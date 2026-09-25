@@ -6,6 +6,12 @@ nav_order: 2
 
 # Changelog
 
+# Unreleased changes
+
+### Devices
+
+- `Light` gains `group_address_brightness_speed` (DPT 225.001, `DPT_ScalingSpeed`) and `set_brightness()` takes an optional `transition_seconds`, so a light wired to a combined value/dimming-time object (e.g. a DALI gateway) can dim to a brightness over a given time instead of a fixed time configured in the actuator. The object is write-only, since DPT 225.001 is standardized as input object only.
+
 # 4.2.0 Programming mode and device fixes 2026-12-26
 
 ### Protocol
