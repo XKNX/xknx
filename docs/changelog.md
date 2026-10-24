@@ -21,6 +21,8 @@ nav_order: 2
 
 - Routing and `GatewayScanner`: multicast datagrams are sent from the interface of `local_ip` on macOS too. There the system routing table chose the interface, so with a `local_ip` on another interface telegrams and search requests left through the wrong network or were not sent at all. Linux and Windows already used the interface of `local_ip`.
 - Routing and `GatewayScanner`: multicast datagrams are sent with a TTL of 16 - the default of KNX v01.07.03 - Device Management 03.08.03 - §2.5.18 PID_TTL - instead of 1, so they can pass IP multicast routers. Since 3.7.0 outgoing routing telegrams did not leave the local subnet.
+- Negative L_Data.con confirmations raise `ConfirmationError` instead of being treated as a successfully sent telegram - KNX v01.04.02 - External Message Interface 03.06.03 - §4.1.5.3.4: the Confirm flag of the control field is set when the cEMI Server could not transmit the frame, e.g. no acknowledge on the bus. The sent telegram was counted as `cemi_count_outgoing` and management procedures waited for a response that could never come; now `cemi_count_outgoing_error` is incremented and management procedures fail right away.
+- Outgoing telegrams await their data link layer confirmation one at a time, so a confirmation can no longer be attributed to the wrong telegram when management and group telegrams are sent concurrently. An L_Data.con doesn't tell which L_Data.req it confirms, so a confirmation arriving while two telegrams were waiting released both, and a late confirmation released the next telegram before its own.
 
 ### Management
 
