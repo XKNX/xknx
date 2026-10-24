@@ -27,6 +27,10 @@ nav_order: 2
 - Add `dmp_prog_mode_switch_r_co(conn, mode, verify=False)` and `dm_prog_mode_switch(xknx, individual_address, mode, verify=False)` to `xknx.management.procedures` - KNX v02.01.02 - Management Procedures 03.05.02 - §3.13 DM_ProgMode_Switch, switching the Programming Mode of a device at memory 60h (Realisation Type 2) on or off, on an already-open connection or opening and closing its own.
 - Add the helpers `prog_mode_property_switch_conn(conn, mode, verify=False)`, which switches the Programming Mode through the Device Object's `PID_PROGMODE` (Realisation Type 1), and `prog_mode_switch(xknx, individual_address, mode, verify=False)`, which picks memory 60h or `PID_PROGMODE` by the device's mask version. Both are not in the spec.
 
+### Bugfixes
+
+- Guard the KNXnet/IP receive path: an exception in a frame handler, device or callback is logged instead of closing the connection or skipping other handlers. A KNX Data Secure frame whose decrypted APDU can't be parsed is dropped like one that can't be decrypted, and a `SECURE_WRAPPER` arriving before the IP Secure session is established is discarded instead of raising.
+
 ### Internal
 
 - Comment `ResourceDevicePropertyId.PID_PROGMODE` with its Property Datatype PDT_BITSET8 instead of PDT_GENERIC_01 (KNX v01.10.01 - Resources 03.05.01 - §4.3.5).
