@@ -21,6 +21,28 @@ nav_order: 2
 
 - Routing and `GatewayScanner`: multicast datagrams are sent from the interface of `local_ip` on macOS too. There the system routing table chose the interface, so with a `local_ip` on another interface telegrams and search requests left through the wrong network or were not sent at all. Linux and Windows already used the interface of `local_ip`.
 - Routing and `GatewayScanner`: multicast datagrams are sent with a TTL of 16 - the default of KNX v01.07.03 - Device Management 03.08.03 - §2.5.18 PID_TTL - instead of 1, so they can pass IP multicast routers. Since 3.7.0 outgoing routing telegrams did not leave the local subnet.
+- Add `IPSecureAuthenticationError`, a subclass of `IPSecureError`. A secure tunnel raises it from `XKNX.start()` when the gateway answers the session authentication with `STATUS_AUTHENTICATION_FAILED` or `STATUS_UNAUTHENTICATED` (wrong user id or user password), or when the gateway's `SessionResponse` does not match the device authentication code. It was a `CommunicationError("Tunnel connection could not be established")` with the reason only in `__cause__`, so a credentials problem could not be told from an unreachable gateway. In automatic mode it is raised if no other gateway could be used. Reconnecting an established tunnel is unchanged, it keeps retrying.
+- A failed start of a threaded interface (`ConnectionConfig(threaded=True)`) stops its connection thread for every exception. For anything but a `CommunicationError`, e.g. the `InvalidSecureConfiguration` of an unusable keyring, the "KNX Interface" thread kept running.
+
+### Breaking Changes
+
+- A secure tunnel configured by keyring without a tunnel individual address or user id raises `CommunicationError` instead of `InvalidSecureConfiguration` when the gateway has no free tunnelling slot. All slots being in use is a state of the gateway, not of the configuration. `InvalidSecureConfiguration` is now only raised if the keyring or the configured keys can not be used.
+
+  ```python
+  # before
+  try:
+      await xknx.start()
+  except InvalidSecureConfiguration:
+      ...  # wrong keys - or no free tunnelling slot
+
+  # after
+  try:
+      await xknx.start()
+  except (InvalidSecureConfiguration, IPSecureAuthenticationError):
+      ...  # wrong keys
+  except CommunicationError:
+      ...  # gateway not reachable - or no free tunnelling slot
+  ```
 
 ### Management
 

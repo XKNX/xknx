@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import (
 
 from xknx.exceptions import (
     CouldNotParseKNXIP,
+    IPSecureAuthenticationError,
     IPSecureError,
     KNXSecureValidationError,
 )
@@ -277,12 +278,18 @@ class SecureSession(TCPTransport, _IPSecureTransportLayer):
         # verify it like the ErrorCode of a KNXIPBodyResponse ?
         authentication_response = await request_authentication.request()
         if (
-            authentication_response.status
-            != SecureSessionStatusCode.STATUS_AUTHENTICATION_SUCCESS
-        ):
-            raise IPSecureError(
-                f"Secure session authentication failed: {authentication_response.status}"
+            status := authentication_response.status
+        ) != SecureSessionStatusCode.STATUS_AUTHENTICATION_SUCCESS:
+            _error_class = (
+                IPSecureAuthenticationError
+                if status
+                in (
+                    SecureSessionStatusCode.STATUS_AUTHENTICATION_FAILED,
+                    SecureSessionStatusCode.STATUS_UNAUTHENTICATED,
+                )
+                else IPSecureError
             )
+            raise _error_class(f"Secure session authentication failed: {status}")
         self._session_status_handler = self.register_callback(
             self._handle_session_status, [KNXIPServiceType.SESSION_STATUS]
         )
@@ -317,7 +324,9 @@ class SecureSession(TCPTransport, _IPSecureTransportLayer):
                 mac=session_response.message_authentication_code,
             )
             if mac_tr != response_mac_cbc:
-                raise IPSecureError("SessionResponse MAC verification failed.")
+                raise IPSecureAuthenticationError(
+                    "SessionResponse MAC verification failed."
+                )
         # calculate session key
         ecdh_shared_secret = self._private_key.exchange(self._peer_public_key)
         self._key = sha256_hash(ecdh_shared_secret)[:16]

@@ -9,7 +9,11 @@ import pytest
 from xknx import XKNX
 from xknx.cemi import CEMIFrame, CEMILData, CEMIMessageCode
 from xknx.dpt import DPTArray
-from xknx.exceptions import CommunicationError
+from xknx.exceptions import (
+    CommunicationError,
+    IPSecureAuthenticationError,
+    IPSecureError,
+)
 from xknx.io import TCPTunnel, UDPTunnel
 from xknx.io.const import CONNECTIONSTATE_REQUEST_TIMEOUT, HEARTBEAT_RATE
 from xknx.io.gateway_scanner import GatewayDescriptor
@@ -1050,3 +1054,52 @@ class TestTCPTunnel:
         self.tunnel._prepare_disconnect()
         self.tunnel._connection_lost()
         mock_tunnel_lost.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("transport_error", "raised", "cause"),
+        [
+            (
+                IPSecureAuthenticationError("authentication failed"),
+                IPSecureAuthenticationError,
+                False,
+            ),
+            (IPSecureError("other"), CommunicationError, True),
+            (OSError("unreachable"), CommunicationError, True),
+        ],
+    )
+    @patch("xknx.io.transport.tcp_transport.TCPTransport.stop")
+    @patch("xknx.io.transport.tcp_transport.TCPTransport.connect")
+    async def test_connect_error(
+        self,
+        mock_transport_connect: MagicMock,
+        mock_transport_stop: MagicMock,
+        transport_error: Exception,
+        raised: type[CommunicationError],
+        cause: bool,
+    ) -> None:
+        """Test only an authentication error is passed through unwrapped."""
+        mock_transport_connect.side_effect = transport_error
+        with pytest.raises(CommunicationError) as exc_info:
+            await self.tunnel.connect()
+        assert exc_info.type is raised
+        assert exc_info.value.__cause__ is (transport_error if cause else None)
+        mock_transport_stop.assert_called_once()
+
+    @patch("xknx.io.transport.tcp_transport.TCPTransport.stop")
+    @patch("xknx.io.transport.tcp_transport.TCPTransport.connect")
+    async def test_reconnect_retries_after_authentication_error(
+        self,
+        mock_transport_connect: MagicMock,
+        mock_transport_stop: MagicMock,
+        time_travel: EventLoopClockAdvancer,
+    ) -> None:
+        """Test the reconnect loop keeps retrying after an authentication error."""
+        mock_transport_connect.side_effect = IPSecureAuthenticationError("failed")
+        self.tunnel.auto_reconnect = True
+        self.tunnel._tunnel_lost()
+        await time_travel(0)
+        assert mock_transport_connect.call_count == 1
+        await time_travel(self.tunnel.auto_reconnect_wait)
+        assert mock_transport_connect.call_count == 2
+        assert not self.tunnel._reconnect_task.done()
+        await self.tunnel.disconnect()

@@ -17,6 +17,7 @@ from xknx.cemi import CEMIFrame
 from xknx.core import XknxConnectionState, XknxConnectionType
 from xknx.exceptions import (
     CommunicationError,
+    IPSecureAuthenticationError,
     RequestResponseError,
     TunnellingAckError,
 )
@@ -132,7 +133,8 @@ class _Tunnel(Interface):
         """
         Connect to a KNX tunneling interface.
 
-        Raise CommunicationError when not successful.
+        Raise CommunicationError when not successful - IPSecureAuthenticationError
+        when the secure session handshake failed authentication.
         """
         self.xknx.connection_manager.connection_state_changed(
             XknxConnectionState.CONNECTING, self.connection_type
@@ -152,6 +154,8 @@ class _Tunnel(Interface):
             )
             # close transport to prevent open file descriptors
             self.transport.stop()
+            if isinstance(ex, IPSecureAuthenticationError):
+                raise
             raise CommunicationError(
                 "Tunnel connection could not be established"
             ) from ex

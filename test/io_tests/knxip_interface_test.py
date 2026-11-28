@@ -12,7 +12,11 @@ from unittest.mock import DEFAULT, Mock, patch
 import pytest
 
 from xknx import XKNX
-from xknx.exceptions.exception import CommunicationError, InvalidSecureConfiguration
+from xknx.exceptions.exception import (
+    CommunicationError,
+    InvalidSecureConfiguration,
+    IPSecureAuthenticationError,
+)
 from xknx.io import (
     ConnectionConfig,
     ConnectionType,
@@ -95,6 +99,56 @@ class TestKNXIPInterface:
             start_tunnelling_tcp_mock.assert_called_once()
             start_tunnelling_udp_mock.assert_called_once()
             start_routing_mock.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("tcp_tunnel_error", "raised"),
+        [
+            (CommunicationError("Error"), IPSecureAuthenticationError),
+            (None, None),
+        ],
+    )
+    async def test_start_automatic_authentication_error(
+        self,
+        tcp_tunnel_error: CommunicationError | None,
+        raised: type[CommunicationError] | None,
+    ) -> None:
+        """Test an authentication error is raised only if no other gateway is usable."""
+        interface = knx_interface_factory(self.xknx, ConnectionConfig())
+
+        async def gateway_generator_mock(_: Any) -> AsyncGenerator[GatewayDescriptor]:
+            secure_interface = GatewayDescriptor(
+                ip_addr="10.1.2.3",
+                port=3671,
+                supports_tunnelling_tcp=True,
+                supports_secure=True,
+            )
+            secure_interface.tunnelling_requires_secure = True
+            yield secure_interface
+            yield GatewayDescriptor(
+                ip_addr="10.1.2.4", port=3671, supports_tunnelling_tcp=True
+            )
+
+        with (
+            patch(
+                "xknx.io.knxip_interface.GatewayScanner.async_scan",
+                new=gateway_generator_mock,
+            ),
+            patch(
+                "xknx.io.KNXIPInterface._start_secure_tunnelling_tcp",
+                side_effect=IPSecureAuthenticationError("Error"),
+            ) as start_secure_tunnelling_tcp,
+            patch(
+                "xknx.io.KNXIPInterface._start_tunnelling_tcp",
+                side_effect=tcp_tunnel_error,
+            ) as start_tunnelling_tcp_mock,
+        ):
+            if raised is None:
+                await interface.start()
+            else:
+                with pytest.raises(raised):
+                    await interface.start()
+            start_secure_tunnelling_tcp.assert_called_once()
+            start_tunnelling_tcp_mock.assert_called_once()
 
     async def test_start_automatic_with_keyring(self) -> None:
         """Test starting with automatic mode and keyring."""
@@ -377,19 +431,31 @@ class TestKNXIPInterface:
             disconnect_routing_mock.assert_called_once_with()
             assert interface._interface is None
 
-    async def test_threaded_connection_unsuccessful_start(self) -> None:
+    @pytest.mark.parametrize(
+        "error",
+        [
+            CommunicationError("Error"),
+            InvalidSecureConfiguration("Error"),
+            FileNotFoundError("keyring"),
+        ],
+    )
+    async def test_threaded_connection_unsuccessful_start(
+        self, error: Exception
+    ) -> None:
         """Test cleanup when unsuccessful initial connection."""
         connection_config = ConnectionConfig(threaded=True)
         assert connection_config.connection_type == ConnectionType.AUTOMATIC
-        with patch(
-            "xknx.io.KNXIPInterface._start", side_effect=CommunicationError("Error")
-        ):
+        # start the executor thread used to spawn and join the connection thread
+        await asyncio.get_running_loop().run_in_executor(None, lambda: None)
+        threads_before = set(threading.enumerate())
+        with patch("xknx.io.KNXIPInterface._start", side_effect=error):
             interface = knx_interface_factory(self.xknx, connection_config)
-            with pytest.raises(CommunicationError):
+            with pytest.raises(type(error)):
                 await interface.start()
             # thread and loop are cleaned up after unsuccessful start
             assert interface._connection_thread is None
             assert interface._thread_loop is None
+            assert not set(threading.enumerate()) - threads_before
 
     @staticmethod
     @contextmanager
@@ -767,6 +833,39 @@ class TestKNXIPInterface:
                 return_value=gateway_description,
             ),
             pytest.raises(InvalidSecureConfiguration),
+        ):
+            interface = knx_interface_factory(self.xknx, connection_config)
+            await interface.start()
+
+    async def test_no_free_tunnelling_slot(self) -> None:
+        """Test a gateway without free slots is a connection error, not a configuration error."""
+        gateway_ip = "192.168.1.1"
+        connection_config = ConnectionConfig(
+            connection_type=ConnectionType.TUNNELING_TCP_SECURE,
+            gateway_ip=gateway_ip,
+            secure_config=SecureConfig(
+                knxkeys_file_path=self.knxkeys_file, knxkeys_password="password"
+            ),
+        )
+        gateway_description = GatewayDescriptor(
+            ip_addr=gateway_ip,
+            port=3671,
+            supports_tunnelling_tcp=True,
+            supports_secure=True,
+            individual_address=IndividualAddress("1.0.0"),
+        )
+        gateway_description.tunnelling_requires_secure = True
+        gateway_description.tunnelling_slots = {
+            IndividualAddress("1.0.1"): TunnelingSlotStatus(
+                usable=True, authorized=False, free=False
+            ),
+        }
+        with (
+            patch(
+                "xknx.io.knxip_interface.request_description",
+                return_value=gateway_description,
+            ),
+            pytest.raises(CommunicationError, match="No free tunnelling slots"),
         ):
             interface = knx_interface_factory(self.xknx, connection_config)
             await interface.start()

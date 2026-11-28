@@ -19,6 +19,7 @@ from xknx.cemi import CEMIFrame
 from xknx.exceptions import (
     CommunicationError,
     InvalidSecureConfiguration,
+    IPSecureAuthenticationError,
     XKNXException,
 )
 from xknx.io import util
@@ -69,7 +70,13 @@ class KNXIPInterface:
         self._interface: Interface | None = None
 
     async def start(self) -> None:
-        """Start KNX/IP interface. Raise `CommunicationError` if connection fails."""
+        """
+        Start KNX/IP interface.
+
+        Raise `CommunicationError` if connection fails - `IPSecureAuthenticationError`
+        if a secure session could not be authenticated. Raise `InvalidSecureConfiguration`
+        if the keyring or the configured keys can not be used.
+        """
         await self._start()
 
     async def _start(self) -> None:
@@ -150,6 +157,7 @@ class KNXIPInterface:
                     if interface.host is not None
                     and interface.type is InterfaceType.TUNNELING
                 )
+        authentication_error: IPSecureAuthenticationError | None = None
         async for gateway in GatewayScanner(
             self.xknx,
             local_ip=local_ip,
@@ -188,6 +196,8 @@ class KNXIPInterface:
                     await self._start_routing(local_ip=local_ip)
             except CommunicationError as ex:
                 logger.debug("Skipping %s. Could not connect: %s", gateway, ex)
+                if isinstance(ex, IPSecureAuthenticationError):
+                    authentication_error = ex
                 continue
             except InvalidSecureConfiguration as ex:
                 logger.debug(
@@ -198,6 +208,9 @@ class KNXIPInterface:
                 self._gateway_info = gateway
                 break
         else:
+            if authentication_error is not None:
+                # no other gateway was usable - report the credentials problem
+                raise authentication_error
             raise CommunicationError(
                 f"No usable KNX/IP device found{' in keyring file' if keyring_host_filter else ''}."
             )
@@ -332,7 +345,7 @@ class KNXIPInterface:
             if slot.usable and slot.free
         ]
         if not _free_slots:
-            raise InvalidSecureConfiguration(
+            raise CommunicationError(
                 f"No free tunnelling slots found on gateway {host_ia}"
             )
         for _tunnel_ia in _free_slots:
@@ -573,8 +586,9 @@ class KNXIPInterfaceThreaded(KNXIPInterface):
         try:
             await asyncio.shield(init_thread)
             return await self._await_from_connection_thread(self._start())
-        except (CommunicationError, asyncio.CancelledError):
-            # a cancelled start must not leave the thread starting up behind stop()
+        except (Exception, asyncio.CancelledError):
+            # a failed or cancelled start must not leave the thread running or
+            # starting up behind stop()
             await init_thread
             await self.stop()
             raise

@@ -7,7 +7,13 @@ from unittest.mock import Mock, patch
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 import pytest
 
-from xknx.exceptions import CommunicationError, CouldNotParseKNXIP, IPSecureError
+from xknx.exceptions import (
+    CommunicationError,
+    CouldNotParseKNXIP,
+    IPSecureAuthenticationError,
+    IPSecureError,
+    RequestResponseError,
+)
 from xknx.io.const import SESSION_KEEPALIVE_RATE
 from xknx.io.ip_secure import SecureSession
 from xknx.knxip import (
@@ -378,10 +384,10 @@ class TestSecureSession:
                 ),
             )
         )
-        with pytest.raises(CommunicationError):
-            self.session.handle_knxipframe(
-                session_response_frame, HPAI(*self.mock_addr)
-            )
+        self.session.handle_knxipframe(session_response_frame, HPAI(*self.mock_addr))
+        with pytest.raises(
+            IPSecureAuthenticationError, match="SessionResponse MAC verification"
+        ):
             await connect_task
         # only SessionRequest, no SessionAuthenticate
         mock_super_send.assert_called_once()
@@ -486,9 +492,61 @@ class TestSecureSession:
             )
         )
         self.session.handle_knxipframe(session_response_frame, HPAI(*self.mock_addr))
-        with pytest.raises(CommunicationError):
+        # an unanswered SessionAuthenticate is not an authentication failure
+        with pytest.raises(RequestResponseError) as exc_info:
             await time_travel(10)
             await connect_task
+        assert not isinstance(exc_info.value, IPSecureAuthenticationError)
+
+    @pytest.mark.parametrize(
+        ("status", "authentication_error"),
+        [
+            (SecureSessionStatusCode.STATUS_AUTHENTICATION_FAILED, True),
+            (SecureSessionStatusCode.STATUS_UNAUTHENTICATED, True),
+            (SecureSessionStatusCode.STATUS_TIMEOUT, False),
+            (SecureSessionStatusCode.STATUS_CLOSE, False),
+        ],
+    )
+    @patch("xknx.io.transport.tcp_transport.TCPTransport.connect")
+    @patch("xknx.io.transport.tcp_transport.TCPTransport.send")
+    @patch(
+        "xknx.io.ip_secure.generate_ecdh_key_pair",
+        return_value=(mock_private_key, mock_public_key),
+    )
+    async def test_authentication_rejected(
+        self,
+        _mock_generate: Mock,
+        mock_super_send: Mock,
+        mock_super_connect: Mock,
+        time_travel: EventLoopClockAdvancer,
+        status: SecureSessionStatusCode,
+        authentication_error: bool,
+    ) -> None:
+        """Test a SessionStatus other than success answering SessionAuthenticate."""
+        connect_task = asyncio.create_task(self.session.connect())
+        await time_travel(0)
+        session_response_frame = KNXIPFrame.init_from_body(
+            SessionResponse(
+                secure_session_id=1,
+                ecdh_server_public_key=self.mock_server_public_key,
+                message_authentication_code=bytes.fromhex(
+                    "a9 22 50 5a aa 43 61 63 57 0b d5 49 4c 2d f2 a3"
+                ),
+            )
+        )
+        self.session.handle_knxipframe(session_response_frame, HPAI(*self.mock_addr))
+        await time_travel(0)
+        # the session key is symmetric - encrypt the server's answer with it
+        session_status_frame = self.session.encrypt_frame(
+            KNXIPFrame.init_from_body(SessionStatus(status=status))
+        )
+        self.session.handle_knxipframe(session_status_frame, HPAI(*self.mock_addr))
+        with pytest.raises(IPSecureError, match=status.name) as exc_info:
+            await connect_task
+        assert (
+            isinstance(exc_info.value, IPSecureAuthenticationError)
+            is authentication_error
+        )
 
     def test_receive_plain_frames(self) -> None:
         """Test that only a SessionResponse is handled unencrypted."""

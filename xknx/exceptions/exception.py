@@ -47,6 +47,16 @@ class IPSecureError(CommunicationError):
     """Error in IP Secure communication."""
 
 
+class IPSecureAuthenticationError(IPSecureError):
+    """
+    The secure session handshake failed authentication.
+
+    Raised when the gateway rejects the user credentials or when the gateway
+    could not be authenticated with the device authentication code. Retrying with
+    the same credentials can not succeed.
+    """
+
+
 class RequestResponseError(CommunicationError):
     """A KNXnet/IP request was not answered, or answered with an error status."""
 
