@@ -1,7 +1,7 @@
 """Tests for tunnelling over KNX USB interfaces."""
 
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 import importlib.abc
 from importlib.machinery import ModuleSpec
 import importlib.util
@@ -42,7 +42,7 @@ from xknx.secure.keyring import sync_load_keyring
 from xknx.telegram import GroupAddress, IndividualAddress, Telegram
 from xknx.telegram.apci import GroupValueWrite
 
-from .conftest import SPACELOGIC_ENUMERATION, FakeHIDModule, FakeInterface
+from .conftest import SPACELOGIC_ENUMERATION, FakeHIDModule, FakeInterface, until
 
 
 def _group_write(source: IndividualAddress) -> CEMIFrame:
@@ -63,13 +63,6 @@ GROUP_WRITE = _group_write(IndividualAddress("1.0.2"))
 USB_KEYRING = (
     Path(__file__).parents[2] / "secure_tests" / "resources" / "DataSecure_usb.knxkeys"
 )
-
-
-async def _until(condition: Callable[[], bool], timeout: float = 2.0) -> None:
-    """Wait for something done by the reader thread - it can't set an asyncio.Event."""
-    async with asyncio.timeout(timeout):
-        while not condition():  # noqa: ASYNC110
-            await asyncio.sleep(0.01)
 
 
 @pytest.fixture(autouse=True)
@@ -184,18 +177,18 @@ class TestUSBTunnel:
         await tunnel.send_cemi(cemi)
         raw = cemi.to_knx()
         assert fake_hid.interface.written_cemi()[-1] == raw
-        await _until(lambda: self.cemi_received.call_count == 1)
+        await until(lambda: self.cemi_received.call_count == 1)
         assert self.cemi_received.call_args.args[0] == bytes((0x2E,)) + raw[1:]
 
         # an indication from the bus
         fake_hid.interface.send_cemi(bytes.fromhex("2900bce0102f0012030080346a"))
-        await _until(lambda: self.cemi_received.call_count == 2)
+        await until(lambda: self.cemi_received.call_count == 2)
         assert self.cemi_received.call_args.args[0] == bytes.fromhex(
             "2900bce0102f0012030080346a"
         )
         # property confirmations nobody of this connection waits for are passed on
         fake_hid.interface.send_cemi(bytes.fromhex("fb000001391001 10"))
-        await _until(lambda: self.cemi_received.call_count == 3)
+        await until(lambda: self.cemi_received.call_count == 3)
         # frames in another EMI type and other protocols are ignored
         fake_hid.interface.send_frame(
             device_feature_frame(
@@ -215,7 +208,7 @@ class TestUSBTunnel:
         assert interface.properties[(8, 52)] == b"\x01"
         busmon = bytes.fromhex("2b0703010304020300bce0102f0012030080346a")
         interface.send_cemi(busmon)
-        await _until(lambda: self.cemi_received.call_count == 1)
+        await until(lambda: self.cemi_received.call_count == 1)
         assert self.cemi_received.call_args.args[0] == busmon
         with pytest.raises(CommunicationError, match="bus monitor mode"):
             await tunnel.send_cemi(
@@ -236,7 +229,7 @@ class TestUSBTunnel:
                     status,
                 )
             )
-        await _until(lambda: len(self.states) == 2)
+        await until(lambda: len(self.states) == 2)
         await asyncio.sleep(0.05)
         # a repeated info changes nothing
         assert self.states == [
@@ -355,12 +348,12 @@ class TestUSBTunnel:
         assert self.xknx.current_address == IndividualAddress(0)
         # a request with a source of its own doesn't tell the interface's address
         await tunnel.send_cemi(GROUP_WRITE)
-        await _until(lambda: self.cemi_received.call_count == 1)
+        await until(lambda: self.cemi_received.call_count == 1)
         assert tunnel.info is not None
         assert tunnel.info.individual_address is None
         with caplog.at_level(logging.INFO, logger="xknx.log"):
             await tunnel.send_cemi(_group_write(IndividualAddress(0)))
-            await _until(lambda: self.cemi_received.call_count == 2)
+            await until(lambda: self.cemi_received.call_count == 2)
         assert self.xknx.current_address == IndividualAddress("1.0.2")
         assert tunnel.info.individual_address == IndividualAddress("1.0.2")
         assert "sends with the individual address 1.0.2" in caplog.text
@@ -389,7 +382,7 @@ class TestUSBTunnel:
         caplog.clear()
         with caplog.at_level(logging.WARNING, logger="xknx.log"):
             await tunnel.send_cemi(_group_write(IndividualAddress(0)))
-            await _until(lambda: self.cemi_received.call_count == 1)
+            await until(lambda: self.cemi_received.call_count == 1)
         assert "1.0.2, which is no interface of the keyring" in caplog.text
         assert "may be dropped unless the devices know this address" in caplog.text
         await tunnel.send_cemi(self._secure_write())
@@ -556,9 +549,9 @@ class TestUSBTunnel:
         fake_hid.interface.confirmation_source = b"\x10\x09"
         with caplog.at_level(logging.WARNING, logger="xknx.log"):
             await tunnel.send_cemi(GROUP_WRITE)
-            await _until(lambda: self.cemi_received.call_count == 2)
+            await until(lambda: self.cemi_received.call_count == 2)
             await tunnel.send_cemi(GROUP_WRITE)
-            await _until(lambda: self.cemi_received.call_count == 3)
+            await until(lambda: self.cemi_received.call_count == 3)
         assert caplog.text.count("sent with the individual address 1.0.9") == 1
         assert "instead of 1.0.2" in caplog.text
         await tunnel.disconnect()
@@ -570,8 +563,8 @@ class TestUSBTunnel:
         interface = fake_hid.interface
         self.states.clear()
         interface.reset()
-        await _until(lambda: interface.properties[(8, 52)] == b"\x00")
-        await _until(
+        await until(lambda: interface.properties[(8, 52)] == b"\x00")
+        await until(
             lambda: (
                 bool(self.states)
                 and self.states[-1][0] is XknxConnectionState.CONNECTED
@@ -601,9 +594,9 @@ class TestUSBTunnel:
         interface = fake_hid.interface
         interface.answers = False
         interface.reset()
-        await _until(lambda: self.states[-1][0] is XknxConnectionState.DISCONNECTED)
+        await until(lambda: self.states[-1][0] is XknxConnectionState.DISCONNECTED)
         interface.answers = True
-        await _until(lambda: self.states[-1][0] is XknxConnectionState.CONNECTED)
+        await until(lambda: self.states[-1][0] is XknxConnectionState.CONNECTED)
         assert interface.open_count >= 2
         await tunnel.stop_reconnect()
         await tunnel.disconnect()
@@ -632,7 +625,7 @@ class TestUSBTunnel:
                 DeviceFeatureService.INFO, DeviceFeature.BUS_CONNECTION_STATUS, b"\x01"
             )
         )
-        await _until(lambda: self.states[-1][0] is XknxConnectionState.CONNECTED)
+        await until(lambda: self.states[-1][0] is XknxConnectionState.CONNECTED)
         await tunnel.send_cemi(GROUP_WRITE)
         await tunnel.disconnect()
 
@@ -729,8 +722,8 @@ class TestUSBTunnel:
         tunnel = self.tunnel()
         await tunnel.connect()
         fake_hid.interface.unplugged.set()
-        await _until(lambda: self.states[-1][0] is XknxConnectionState.DISCONNECTED)
-        await _until(lambda: fake_hid.closed == 1)
+        await until(lambda: self.states[-1][0] is XknxConnectionState.DISCONNECTED)
+        await until(lambda: fake_hid.closed == 1)
         with pytest.raises(CommunicationError):
             await tunnel.send_cemi(
                 CEMIFrame(code=CEMIMessageCode.M_RESET_REQ, data=None)
@@ -748,14 +741,14 @@ class TestUSBTunnel:
         await tunnel.connect()
         interface = fake_hid.interface
         interface.unplugged.set()
-        await _until(lambda: self.states[-1][0] is XknxConnectionState.DISCONNECTED)
+        await until(lambda: self.states[-1][0] is XknxConnectionState.DISCONNECTED)
         # reconnect attempts fail while it is unplugged
         await asyncio.sleep(0.05)
         assert [state for state, _ in self.states].count(
             XknxConnectionState.CONNECTING
         ) > 2
         interface.unplugged.clear()
-        await _until(lambda: self.states[-1][0] is XknxConnectionState.CONNECTED)
+        await until(lambda: self.states[-1][0] is XknxConnectionState.CONNECTED)
         assert interface.open_count == 2
         await tunnel.stop_reconnect()
         await tunnel.disconnect()
@@ -770,7 +763,7 @@ class TestUSBTunnel:
         )
         await tunnel.connect()
         fake_hid.interface.unplugged.set()
-        await _until(lambda: self.states[-1][0] is XknxConnectionState.DISCONNECTED)
+        await until(lambda: self.states[-1][0] is XknxConnectionState.DISCONNECTED)
         await tunnel.stop_reconnect()
         await asyncio.sleep(0.1)
         await tunnel.disconnect()
@@ -804,7 +797,7 @@ class TestUSBTunnel:
         interface.send_cemi(bytes.fromhex("fb0000"))
         # and one frame that is passed on, after all others were handled
         interface.send_cemi(bytes.fromhex("2900bce0102f0012030080346a"))
-        await _until(lambda: self.cemi_received.call_count == 1)
+        await until(lambda: self.cemi_received.call_count == 1)
         assert self.cemi_received.call_args.args[0][0] == 0x29
         await tunnel.disconnect()
 
@@ -822,7 +815,7 @@ class TestUSBTunnel:
             tunnel._feature_get(DeviceFeature.MANUFACTURER_CODE)
         )
         prop = asyncio.create_task(tunnel._read_max_apdu_length())
-        await _until(lambda: len(interface.written) >= 11)
+        await until(lambda: len(interface.written) >= 11)
         interface.unplugged.set()
         with pytest.raises(CommunicationError, match="USB connection closed"):
             await feature
@@ -869,7 +862,7 @@ class TestUSBTunnel:
             USBTunnel, "connect", AsyncMock(side_effect=RuntimeError("boom"))
         ) as connect:
             fake_hid.interface.unplugged.set()
-            await _until(lambda: connect.await_count >= 2)
+            await until(lambda: connect.await_count >= 2)
             # disconnecting ends the reconnect
             await tunnel.disconnect()
             count = connect.await_count
@@ -1083,7 +1076,7 @@ class TestThreadedUSB:
         await xknx.connection_manager.register_loop()
         await xknx.knxip_interface.start()
         try:
-            await _until(
+            await until(
                 lambda: xknx.connection_manager.state is XknxConnectionState.CONNECTED
             )
             info = xknx.knxip_interface.usb_interface_info()
