@@ -320,6 +320,8 @@ class DPTCoefficient(DPT2ByteFloat):
     DPT 9.031 DPT_Coefficient.
 
     KNX AN188 v02 - WGI accepted DPTs 07.17 - §4
+
+    AN188 v02 is a Draft for Voting, not yet part of the approved standard.
     """
 
     dpt_main_number = 9

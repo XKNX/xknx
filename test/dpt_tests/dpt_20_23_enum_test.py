@@ -18,6 +18,7 @@ from xknx.dpt import (
     DPTBinary,
     DPTBlindsControlMode,
     DPTBlinkingMode,
+    DPTBreakerStatus,
     DPTBuildingMode,
     DPTBurnerType,
     DPTCloudCover,
@@ -31,8 +32,10 @@ from xknx.dpt import (
     DPTDimmPBModel,
     DPTEnum,
     DPTErrorClassHVAC,
+    DPTEuridisCommunicationInterfaceStatus,
     DPTFanMode,
     DPTFuelType,
+    DPTGasMeasurementCondition,
     DPTHeaterMode,
     DPTHumDehumMode,
     DPTHVACEmergMode,
@@ -43,10 +46,16 @@ from xknx.dpt import (
     DPTLoadTypeDetected,
     DPTLoadTypeSet,
     DPTMasterSlaveMode,
+    DPTMBusBreakerValveState,
+    DPTMedium,
     DPTMeteringDeviceType,
     DPTOccMode,
     DPTOnOffAction,
     DPTPBAction,
+    DPTPBFunction,
+    DPTPeakEvent,
+    DPTPeakEventNotice,
+    DPTPLCStatus,
     DPTPowerReturnMode,
     DPTPriority,
     DPTPSUMode,
@@ -61,7 +70,9 @@ from xknx.dpt import (
     DPTStatusRoomSetp,
     DPTSwitchOnMode,
     DPTSwitchPBModel,
+    DPTTICType,
     DPTTimeDelay,
+    DPTTypeTICChannel,
     DPTUpDownAction,
     DPTValveMode,
 )
@@ -70,7 +81,10 @@ from xknx.dpt.dpt_20 import (
     CommMode,
     DamperMode,
     LoadTypeDetected,
+    MBusBreakerValveState,
+    Medium,
     MeteringDeviceType,
+    PBFunction,
     Priority,
 )
 from xknx.dpt.dpt_23 import AlarmReaction, HVACPBAction
@@ -130,6 +144,17 @@ N8_TYPES: list[type[DPTEnum]] = [
     DPTAddInfoTypes,
     DPTRFModeSelect,
     DPTRFFilterSelect,
+    DPTMedium,
+    DPTPBFunction,
+    DPTMBusBreakerValveState,
+    DPTGasMeasurementCondition,
+    DPTBreakerStatus,
+    DPTEuridisCommunicationInterfaceStatus,
+    DPTPLCStatus,
+    DPTPeakEventNotice,
+    DPTPeakEvent,
+    DPTTICType,
+    DPTTypeTICChannel,
 ]
 N2_TYPES: list[type[DPTEnum]] = [
     DPTOnOffAction,
@@ -167,7 +192,7 @@ def test_reserved_values_are_refused(dpt: type[DPTEnum]) -> None:
         with pytest.raises(ConversionError):
             dpt.to_knx(raw)
     with pytest.raises(ConversionError):
-        dpt.to_knx("invalid")
+        dpt.to_knx("no_such_member")
 
 
 @pytest.mark.parametrize("dpt", N8_TYPES)
@@ -220,6 +245,13 @@ def test_lookup(dpt: type[DPTEnum]) -> None:
         (DPTCommMode, 0xFF, CommMode.NO_LAYER),
         (DPTAlarmReaction, 2, AlarmReaction.ALARM_POSITION_DOWN),
         (DPTHVACPBAction, 3, HVACPBAction.BUILDING_PROTECTION_AUTO),
+        # §8.1: 3 and 4 are reserved, 5 is KNX IP
+        (DPTMedium, 5, Medium.IP),
+        # §8.1: 0 and 15 are reserved
+        (DPTPBFunction, 16, PBFunction.FORCED_UP),
+        (DPTPBFunction, 55, PBFunction.SUB_DETECTOR),
+        # §9.5: 255 is invalid
+        (DPTMBusBreakerValveState, 0xFF, MBusBreakerValveState.INVALID),
     ],
 )
 def test_values_from_the_standard(dpt: type[DPTEnum], raw: int, value: object) -> None:

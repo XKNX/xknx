@@ -37,7 +37,7 @@ class TestDPT4ByteFloat:
         """Test DPTReactivePower object."""
         assert DPTReactivePower.from_knx(DPTArray((0x43, 0xC6, 0x80, 00))) == 397
         assert DPTReactivePower.to_knx(-397) == DPTArray((0xC3, 0xC6, 0x80, 00))
-        assert DPTReactivePower.unit == "VAr"
+        assert DPTReactivePower.unit == "VAR"
 
     def test_14_055(self) -> None:
         """Test DPTPhaseAngleDeg object."""

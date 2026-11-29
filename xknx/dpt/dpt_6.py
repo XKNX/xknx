@@ -94,6 +94,11 @@ _STATUS_BITS = {
 _MODE_MASK = 0b111
 
 
+def _is_mode(mode: object) -> bool:
+    """Return True for a StatusMode3 mode: the int 0, 1 or 2 (no bool, no float)."""
+    return isinstance(mode, int) and not isinstance(mode, bool) and mode in (0, 1, 2)
+
+
 @dataclass(slots=True)
 class StatusMode3(DPTComplexData):
     """
@@ -121,7 +126,7 @@ class StatusMode3(DPTComplexData):
         for name, value in status.items():
             if not isinstance(value, bool):
                 raise ValueError(f"Invalid value for StatusMode3 `{name}`: {value!r}")
-        if isinstance(mode, bool) or mode not in (0, 1, 2):
+        if not _is_mode(mode):
             raise ValueError(f"Invalid value for StatusMode3 `mode`: {mode!r}")
         return cls(**status, mode=mode)
 
@@ -168,7 +173,7 @@ class DPTStatusMode3(DPTComplex[StatusMode3]):
     @classmethod
     def _to_knx(cls, value: StatusMode3) -> DPTArray:
         """Serialize to KNX/IP raw data."""
-        if isinstance(value.mode, bool) or value.mode not in (0, 1, 2):
+        if not _is_mode(value.mode):
             raise ValueError(f"Invalid value for `mode`: {value.mode!r}")
         raw = 1 << value.mode
         for name, bit in _STATUS_BITS.items():

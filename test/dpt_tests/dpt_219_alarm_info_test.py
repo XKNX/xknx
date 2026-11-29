@@ -122,6 +122,19 @@ class TestAlarmInfo:
             is None
         )
 
+    def test_void_priority_is_none(self) -> None:
+        """Test Priority.VOID is kept as None, so 'no priority' has one representation."""
+        alarm = AlarmInfo(
+            log_number=1,
+            alarm_priority=Priority.VOID,
+            application_area=ApplicationArea.LIGHTING,
+            error_class=0,
+        )
+        assert alarm.alarm_priority is None
+        assert alarm.as_dict()["alarm_priority"] is None
+        assert DPTAlarmInfo.from_knx(DPTAlarmInfo.to_knx(alarm)) == alarm
+        assert AlarmInfo.from_dict(alarm.as_dict()) == alarm
+
     @pytest.mark.parametrize(
         "data",
         [
@@ -387,7 +400,7 @@ class TestDPTAlarmInfo:
                 "name": "alarm_priority",
                 "type": "enum",
                 "required": False,
-                "options": ["high", "medium", "low", "void"],
+                "options": ["high", "medium", "low"],
             },
             {
                 "name": "application_area",

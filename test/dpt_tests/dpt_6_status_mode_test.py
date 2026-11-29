@@ -80,6 +80,7 @@ class TestDPTStatusMode3:
         [
             StatusMode3(**_ALL_SET, mode=3),
             StatusMode3(**_ALL_SET, mode=True),
+            StatusMode3(**_ALL_SET, mode=1.0),  # type: ignore[arg-type]
             StatusMode3(**{**_ALL_SET, "status_c": 1}, mode=0),  # type: ignore[arg-type]
         ],
     )
@@ -94,6 +95,7 @@ class TestDPTStatusMode3:
             {**_ALL_SET},
             {**_ALL_SET, "mode": 3},
             {**_ALL_SET, "mode": True},
+            {**_ALL_SET, "mode": 1.0},
             {**_ALL_SET, "mode": "1"},
             {**_ALL_SET, "status_b": 0, "mode": 1},
             {"status_a": True, "mode": 1},

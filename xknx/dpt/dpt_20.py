@@ -140,7 +140,8 @@ class LightApplicationMode(DPTEnumData):
     DPT 20.005 DPT_LightApplicationMode - KNX v02.02.01 - Datapoint Types 03.07.02 -
     §3.21
 
-    Values 17 to 255 are manufacturer specific, the others reserved.
+    Values 3 to 16 are reserved, 17 to 255 manufacturer specific. Both are
+    refused (`ConversionError`): an enum member cannot carry a raw value.
     """
 
     NORMAL = 0
@@ -1819,7 +1820,8 @@ class CommMode(DPTEnumData):
     DPT 20.1000 DPT_CommMode - KNX v02.02.01 - Datapoint Types 03.07.02 - §8.1
 
     KNX v01.04.02 - External Message Interface 03.06.03 - §4.2.2.4.2 Table 17;
-    the other values are reserved or manufacturer specific.
+    the other values are reserved, F0h to FEh manufacturer specific. Both are
+    refused (`ConversionError`): an enum member cannot carry a raw value.
     """
 
     DATA_LINK_LAYER = 0x00
@@ -1938,6 +1940,399 @@ class DPTRFFilterSelect(DPTEnum[RFFilterSelect]):
 
     @classmethod
     def _to_knx(cls, value: RFFilterSelect) -> DPTArray:
+        """Return the raw KNX value for an Enum member."""
+        return DPTArray(value.value)
+
+
+class Medium(DPTEnumData):
+    """
+    Enum for the KNX media.
+
+    DPT 20.1004 DPT_Medium - KNX v02.02.01 - Datapoint Types 03.07.02 - §8.1
+    """
+
+    TP1 = 0x00
+    PL110 = 0x01
+    RF = 0x02
+    IP = 0x05
+
+
+class DPTMedium(DPTEnum[Medium]):
+    """
+    Abstraction for DPT 20.1004 DPT_Medium.
+
+    KNX v02.02.01 - Datapoint Types 03.07.02 - §8.1
+    """
+
+    dpt_main_number = 20
+    dpt_sub_number = 1004
+    value_type = "medium"
+    data_type = Medium
+
+    @classmethod
+    def _to_knx(cls, value: Medium) -> DPTArray:
+        """Return the raw KNX value for an Enum member."""
+        return DPTArray(value.value)
+
+
+class PBFunction(DPTEnumData):
+    """
+    Enum for the function of a push button in push button mode (action on the first / second interaction).
+
+    DPT 20.1005 DPT_PB_Function - KNX v02.02.01 - Datapoint Types 03.07.02 - §8.1
+    """
+
+    DEFAULT_FUNCTION = 1
+    ON = 2
+    OFF = 3
+    TOGGLE = 4
+    DIMMING_UP_DOWN = 5
+    DIMMING_UP = 6
+    DIMMING_DOWN = 7
+    ON_OFF = 8
+    TIMED_ON_OFF = 9
+    FORCED_ON = 10
+    FORCED_OFF = 11
+    SHUTTER_UP_PB = 12
+    SHUTTER_DOWN_PB = 13
+    SHUTTER_UP_DOWN_PB = 14
+    FORCED_UP = 16
+    FORCED_DOWN = 17
+    WIND_ALARM = 18
+    RAIN_ALARM = 19
+    HVAC_MODE_COMFORT_ECONOMY = 20
+    HVAC_MODE_COMFORT = 21
+    HVAC_MODE_ECONOMY = 22
+    HVAC_MODE_BUILDING_PROTECTION_AUTO = 23
+    SHUTTER_STOP = 24
+    TIMED_COMFORT_STANDBY = 25
+    FORCED_COMFORT = 26
+    FORCED_BUILDING_PROTECTION = 27
+    SCENE_1 = 28
+    SCENE_2 = 29
+    SCENE_3 = 30
+    SCENE_4 = 31
+    SCENE_5 = 32
+    SCENE_6 = 33
+    SCENE_7 = 34
+    SCENE_8 = 35
+    ABSOLUTE_DIMMING_25 = 36
+    ABSOLUTE_DIMMING_50 = 37
+    ABSOLUTE_DIMMING_75 = 38
+    ABSOLUTE_DIMMING_100 = 39
+    SHUTTER_UP_SWITCH = 40
+    SHUTTER_DOWN_SWITCH = 41
+    SHUTTER_UP_DOWN_SWITCH = 42
+    SHUTTER_DOWN_UP_SWITCH = 43
+    LIGHT_SENSOR = 44
+    SYSTEM_CLOCK = 45
+    BATTERY_STATUS = 46
+    HVAC_MODE_STANDBY = 47
+    HVAC_MODE_AUTO = 48
+    HVAC_MODE_COMFORT_STANDBY = 49
+    HVAC_MODE_BUILDING_PROTECTION = 50
+    TIMED_TOGGLE = 51
+    DIMMING_ABSOLUTE_SWITCH = 52
+    SCENE_SWITCH = 53
+    SMOKE_ALARM = 54
+    SUB_DETECTOR = 55
+
+
+class DPTPBFunction(DPTEnum[PBFunction]):
+    """
+    Abstraction for DPT 20.1005 DPT_PB_Function.
+
+    KNX v02.02.01 - Datapoint Types 03.07.02 - §8.1
+    """
+
+    dpt_main_number = 20
+    dpt_sub_number = 1005
+    value_type = "pb_function"
+    data_type = PBFunction
+
+    @classmethod
+    def _to_knx(cls, value: PBFunction) -> DPTArray:
+        """Return the raw KNX value for an Enum member."""
+        return DPTArray(value.value)
+
+
+class MBusBreakerValveState(DPTEnumData):
+    """
+    Enum for the state of an M-Bus breaker or valve.
+
+    DPT 20.1200 DPT_MBus_BreakerValve_State - KNX v02.02.01 - Datapoint Types 03.07.02 - §9.5
+    """
+
+    CLOSED = 0x00
+    OPEN = 0x01
+    RELEASED = 0x02
+    INVALID = 0xFF
+
+
+class DPTMBusBreakerValveState(DPTEnum[MBusBreakerValveState]):
+    """
+    Abstraction for DPT 20.1200 DPT_MBus_BreakerValve_State.
+
+    KNX v02.02.01 - Datapoint Types 03.07.02 - §9.5
+    """
+
+    dpt_main_number = 20
+    dpt_sub_number = 1200
+    value_type = "mbus_breaker_valve_state"
+    data_type = MBusBreakerValveState
+
+    @classmethod
+    def _to_knx(cls, value: MBusBreakerValveState) -> DPTArray:
+        """Return the raw KNX value for an Enum member."""
+        return DPTArray(value.value)
+
+
+class GasMeasurementCondition(DPTEnumData):
+    """
+    Enum for the condition a gas volume is measured at.
+
+    DPT 20.1202 DPT_Gas_Measurement_Condition - KNX v02.02.01 - Datapoint Types 03.07.02 - §9.5
+    """
+
+    UNKNOWN = 0x00
+    TEMPERATURE_CONVERTED = 0x01
+    AT_BASE_CONDITION = 0x02
+    AT_MEASUREMENT_CONDITION = 0x03
+
+
+class DPTGasMeasurementCondition(DPTEnum[GasMeasurementCondition]):
+    """
+    Abstraction for DPT 20.1202 DPT_Gas_Measurement_Condition.
+
+    KNX v02.02.01 - Datapoint Types 03.07.02 - §9.5
+    """
+
+    dpt_main_number = 20
+    dpt_sub_number = 1202
+    value_type = "gas_measurement_condition"
+    data_type = GasMeasurementCondition
+
+    @classmethod
+    def _to_knx(cls, value: GasMeasurementCondition) -> DPTArray:
+        """Return the raw KNX value for an Enum member."""
+        return DPTArray(value.value)
+
+
+class BreakerStatus(DPTEnumData):
+    """
+    Enum for the status of a breaker.
+
+    DPT 20.1203 DPT_Breaker_Status - KNX v02.02.01 - Datapoint Types 03.07.02 - §9.5
+    """
+
+    CLOSED = 0x00
+    OPEN_ON_OVERLOAD = 0x01
+    OPEN_ON_OVERVOLTAGE = 0x02
+    OPEN_ON_LOAD_SHEDDING = 0x03
+    OPEN_ON_PLC_OR_EURIDIS_COMMAND = 0x04
+    OPEN_ON_OVERHEAT_OVER_MAX_CURRENT = 0x05
+    OPEN_ON_OVERHEAT_UNDER_MAX_CURRENT = 0x06
+
+
+class DPTBreakerStatus(DPTEnum[BreakerStatus]):
+    """
+    Abstraction for DPT 20.1203 DPT_Breaker_Status.
+
+    KNX v02.02.01 - Datapoint Types 03.07.02 - §9.5
+    """
+
+    dpt_main_number = 20
+    dpt_sub_number = 1203
+    value_type = "breaker_status"
+    data_type = BreakerStatus
+
+    @classmethod
+    def _to_knx(cls, value: BreakerStatus) -> DPTArray:
+        """Return the raw KNX value for an Enum member."""
+        return DPTArray(value.value)
+
+
+class EuridisCommunicationInterfaceStatus(DPTEnumData):
+    """
+    Enum for the status of the Euridis communication interface.
+
+    DPT 20.1204 DPT_Euridis_Communication_Interface_Status - KNX v02.02.01 - Datapoint Types 03.07.02 - §9.5
+    """
+
+    DEACTIVATED = 0x00
+    ACTIVATED_WITHOUT_SECURITY = 0x01
+    ACTIVATED_WITH_SECURITY = 0x02
+
+
+class DPTEuridisCommunicationInterfaceStatus(
+    DPTEnum[EuridisCommunicationInterfaceStatus]
+):
+    """
+    Abstraction for DPT 20.1204 DPT_Euridis_Communication_Interface_Status.
+
+    KNX v02.02.01 - Datapoint Types 03.07.02 - §9.5
+    """
+
+    dpt_main_number = 20
+    dpt_sub_number = 1204
+    value_type = "euridis_communication_interface_status"
+    data_type = EuridisCommunicationInterfaceStatus
+
+    @classmethod
+    def _to_knx(cls, value: EuridisCommunicationInterfaceStatus) -> DPTArray:
+        """Return the raw KNX value for an Enum member."""
+        return DPTArray(value.value)
+
+
+class PLCStatus(DPTEnumData):
+    """
+    Enum for the status of a PLC (S-FSK / G3-PLC) link.
+
+    DPT 20.1205 DPT_PLC_Status - KNX v02.02.01 - Datapoint Types 03.07.02 - §9.5
+    """
+
+    NEW_UNLOCK_NOT_ASSOCIATED = 0x00
+    NEW_LOCK_ASSOCIATED = 0x01
+    REGISTERED = 0x02
+
+
+class DPTPLCStatus(DPTEnum[PLCStatus]):
+    """
+    Abstraction for DPT 20.1205 DPT_PLC_Status.
+
+    KNX v02.02.01 - Datapoint Types 03.07.02 - §9.5
+    """
+
+    dpt_main_number = 20
+    dpt_sub_number = 1205
+    value_type = "plc_status"
+    data_type = PLCStatus
+
+    @classmethod
+    def _to_knx(cls, value: PLCStatus) -> DPTArray:
+        """Return the raw KNX value for an Enum member."""
+        return DPTArray(value.value)
+
+
+class PeakEventNotice(DPTEnumData):
+    """
+    Enum for the notice of a peak event.
+
+    DPT 20.1206 DPT_Peak_Event_Notice - KNX v02.02.01 - Datapoint Types 03.07.02 - §9.5
+    """
+
+    NO_NOTICE = 0x00
+    NOTICE_PE1 = 0x01
+    NOTICE_PE2 = 0x02
+    NOTICE_PE3 = 0x03
+
+
+class DPTPeakEventNotice(DPTEnum[PeakEventNotice]):
+    """
+    Abstraction for DPT 20.1206 DPT_Peak_Event_Notice.
+
+    KNX v02.02.01 - Datapoint Types 03.07.02 - §9.5
+    """
+
+    dpt_main_number = 20
+    dpt_sub_number = 1206
+    value_type = "peak_event_notice"
+    data_type = PeakEventNotice
+
+    @classmethod
+    def _to_knx(cls, value: PeakEventNotice) -> DPTArray:
+        """Return the raw KNX value for an Enum member."""
+        return DPTArray(value.value)
+
+
+class PeakEvent(DPTEnumData):
+    """
+    Enum for the peak event in progress.
+
+    DPT 20.1207 DPT_Peak_Event - KNX v02.02.01 - Datapoint Types 03.07.02 - §9.5
+    """
+
+    NO_PEAK_EVENT = 0x00
+    PE1 = 0x01
+    PE2 = 0x02
+    PE3 = 0x03
+
+
+class DPTPeakEvent(DPTEnum[PeakEvent]):
+    """
+    Abstraction for DPT 20.1207 DPT_Peak_Event.
+
+    KNX v02.02.01 - Datapoint Types 03.07.02 - §9.5
+    """
+
+    dpt_main_number = 20
+    dpt_sub_number = 1207
+    value_type = "peak_event"
+    data_type = PeakEvent
+
+    @classmethod
+    def _to_knx(cls, value: PeakEvent) -> DPTArray:
+        """Return the raw KNX value for an Enum member."""
+        return DPTArray(value.value)
+
+
+class TICType(DPTEnumData):
+    """
+    Enum for the type of a TIC (tele-information client) interface.
+
+    DPT 20.1208 DPT_TIC_Type - KNX v02.02.01 - Datapoint Types 03.07.02 - §9.5
+    """
+
+    HISTORICAL = 0x00
+    STANDARD = 0x01
+
+
+class DPTTICType(DPTEnum[TICType]):
+    """
+    Abstraction for DPT 20.1208 DPT_TIC_Type.
+
+    KNX v02.02.01 - Datapoint Types 03.07.02 - §9.5
+    """
+
+    dpt_main_number = 20
+    dpt_sub_number = 1208
+    value_type = "tic_type"
+    data_type = TICType
+
+    @classmethod
+    def _to_knx(cls, value: TICType) -> DPTArray:
+        """Return the raw KNX value for an Enum member."""
+        return DPTArray(value.value)
+
+
+class TICChannelType(DPTEnumData):
+    """
+    Enum for the type of a TIC (tele-information client) channel.
+
+    DPT 20.1209 DPT_Type_TIC_Channel - KNX v02.02.01 - Datapoint Types 03.07.02 - §9.5
+    """
+
+    NONE = 0x00
+    HISTORICAL_SINGLE_PHASE = 0x01
+    HISTORICAL_THREE_PHASE = 0x02
+    STANDARD_SINGLE_PHASE = 0x03
+    STANDARD_THREE_PHASE = 0x04
+
+
+class DPTTypeTICChannel(DPTEnum[TICChannelType]):
+    """
+    Abstraction for DPT 20.1209 DPT_Type_TIC_Channel.
+
+    KNX v02.02.01 - Datapoint Types 03.07.02 - §9.5
+    """
+
+    dpt_main_number = 20
+    dpt_sub_number = 1209
+    value_type = "type_tic_channel"
+    data_type = TICChannelType
+
+    @classmethod
+    def _to_knx(cls, value: TICChannelType) -> DPTArray:
         """Return the raw KNX value for an Enum member."""
         return DPTArray(value.value)
 
