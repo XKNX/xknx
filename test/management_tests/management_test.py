@@ -3,11 +3,13 @@
 import asyncio
 from collections.abc import AsyncGenerator
 import gc
+import logging
 from unittest.mock import AsyncMock, call, patch
 
 import pytest
 
 from xknx import XKNX
+from xknx.cemi import CEMIFrame, CEMILData, CEMIMessageCode
 from xknx.exceptions import (
     CommunicationError,
     ConfirmationError,
@@ -55,6 +57,15 @@ def _from_device(
         direction=TelegramDirection.INCOMING,
         tpci=tpdu,
         payload=payload,
+    )
+
+
+def _ack_to_device(xknx: XKNX, address: IndividualAddress, seq: int) -> Telegram:
+    """Return the T_ACK we send for a telegram of the device."""
+    return Telegram(
+        source_address=xknx.current_address,
+        destination_address=address,
+        tpci=tpci.TAck(seq),
     )
 
 
@@ -147,7 +158,7 @@ async def test_ack_timeout(time_travel: EventLoopClockAdvancer) -> None:
     with pytest.raises(ManagementConnectionTimeout):
         # still no ACK -> timeout
         await task
-    # KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.1: E18 -> A6, the
+    # KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.3: E18 -> A6, the
     # connection is closed with a T_Disconnect
     await asyncio.sleep(0)
     assert xknx.cemi_handler.send_telegram.call_args_list == [
@@ -219,7 +230,7 @@ async def test_nak_repeats_telegram(time_travel: EventLoopClockAdvancer) -> None
     )
     await _settle()
     await time_travel(MANAGEMENT_ACK_TIMEOUT - 1)
-    # KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.1: E12 -> A9
+    # KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.3: E12 -> A9
     xknx.management.process(_from_device(xknx, ia, tpci.TNak(0)))
     await _settle()
     assert (
@@ -244,7 +255,9 @@ async def test_nak_repeats_telegram(time_travel: EventLoopClockAdvancer) -> None
     await conn.disconnect()
 
 
-async def test_unconfirmed_telegram_is_repeated() -> None:
+async def test_unconfirmed_telegram_is_repeated(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """Test a telegram the interface didn't confirm is repeated, not an error."""
     xknx = XKNX()
     xknx.cemi_handler = AsyncMock()
@@ -259,13 +272,18 @@ async def test_unconfirmed_telegram_is_repeated() -> None:
         xknx.management.process(_from_device(xknx, ia, tpci.TAck(0)))
 
     xknx.cemi_handler.send_telegram.side_effect = send
-    # KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.1: E22 -> A0, then the
+    # KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.3: E22 -> A0, then the
     # acknowledge timeout repeats it (E17 -> A9)
-    await conn.send_data(apci.DeviceDescriptorRead(descriptor=0))
+    with caplog.at_level(logging.INFO, logger="xknx.management"):
+        await conn.send_data(apci.DeviceDescriptorRead(descriptor=0))
     assert (
         xknx.cemi_handler.send_telegram.call_args_list
         == [call(_descriptor_read(xknx, ia, 0))] * 2
     )
+    # the reason is the missing confirmation, not the acknowledge timeout
+    assert caplog.messages == [
+        "4.0.1: the interface didn't confirm the telegram. Resending Telegram (1/3)."
+    ]
     xknx.cemi_handler.send_telegram.side_effect = None
     await conn.disconnect()
 
@@ -335,7 +353,7 @@ async def test_nak_after_last_repetition() -> None:
         call(_descriptor_read(xknx, ia, 0))
     ] * (MANAGEMENT_MAX_REPETITIONS + 1)
 
-    # KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.1: E13 -> A6
+    # KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.3: E13 -> A6
     xknx.management.process(_from_device(xknx, ia, tpci.TNak(0)))
     with pytest.raises(ManagementConnectionError, match="NAK"):
         await task
@@ -356,8 +374,10 @@ async def test_nak_after_last_repetition() -> None:
         pytest.param(tpci.TNak(1), id="E11-nak"),
     ],
 )
-async def test_ack_with_other_sequence_number(control: tpci.TAck | tpci.TNak) -> None:
-    """Test an ACK/NAK of another sequence number while waiting closes the connection."""
+async def test_ack_with_other_sequence_number_is_ignored(
+    control: tpci.TAck | tpci.TNak,
+) -> None:
+    """Test an ACK/NAK of another sequence number while waiting is ignored."""
     xknx = XKNX()
     xknx.cemi_handler = AsyncMock()
     ia = IndividualAddress("4.0.1")
@@ -368,31 +388,40 @@ async def test_ack_with_other_sequence_number(control: tpci.TAck | tpci.TNak) ->
         conn.request(payload=apci.DeviceDescriptorRead(descriptor=0))
     )
     await _settle()
-    # KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.1: OPEN_WAIT E09/E11 -> A6
+    # KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.3: OPEN_WAIT E11 -> A0,
+    # and E09 -> A0 as amended by
+    # KNX v02 - TL Style 3 asymmetry removal AN210 - §2.2.1
     xknx.management.process(_from_device(xknx, ia, control))
-    with pytest.raises(ManagementConnectionError, match="does not match"):
-        await task
     await _settle()
+    assert not task.done()
+    xknx.management.process(_from_device(xknx, ia, tpci.TAck(0)))
+    response = _from_device(
+        xknx,
+        ia,
+        tpci.TDataConnected(0),
+        apci.DeviceDescriptorResponse(descriptor=0, value=0x07B0),
+    )
+    xknx.management.process(response)
+    assert await task == response
     assert xknx.cemi_handler.send_telegram.call_args_list == [
         call(_descriptor_read(xknx, ia, 0)),
-        call(_disconnect(xknx, ia)),
+        call(_ack_to_device(xknx, ia, 0)),
     ]
-    with pytest.raises(ManagementConnectionRefused):
-        await conn.send_data(apci.Restart())
     await conn.disconnect()
 
 
 @pytest.mark.parametrize(
     "control",
     [
-        pytest.param(tpci.TAck(0), id="E08-ack"),
-        pytest.param(tpci.TAck(5), id="E09-ack"),
-        pytest.param(tpci.TNak(0), id="E12-nak"),
-        pytest.param(tpci.TNak(5), id="E11-nak"),
+        pytest.param(tpci.TAck(1), id="E08-ack"),
+        pytest.param(tpci.TAck(0), id="E09-ack"),
+        pytest.param(tpci.TNak(0), id="E11-nak"),
     ],
 )
-async def test_ack_while_waiting_for_response(control: tpci.TAck | tpci.TNak) -> None:
-    """Test an ACK/NAK when no telegram awaits one closes the connection."""
+async def test_ack_while_waiting_for_response_is_ignored(
+    control: tpci.TAck | tpci.TNak,
+) -> None:
+    """Test an ACK, or a NAK of another telegram than the next, is ignored when idle."""
     xknx = XKNX()
     xknx.cemi_handler = AsyncMock()
     ia = IndividualAddress("4.0.1")
@@ -405,9 +434,43 @@ async def test_ack_while_waiting_for_response(control: tpci.TAck | tpci.TNak) ->
     await _settle()
     xknx.management.process(_from_device(xknx, ia, tpci.TAck(0)))
     await _settle()
-    # OPEN_IDLE, waiting for the response - KNX v01.02.03 - Transport Layer
-    # 03.03.04 - §5.4.1: E08, E09, E11, E12 -> A6
+    # OPEN_IDLE, waiting for the response, SeqNoSend is 1 -
+    # KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.3: E08, E09, E11 -> A0
     xknx.management.process(_from_device(xknx, ia, control))
+    await _settle()
+    assert not task.done()
+    response = _from_device(
+        xknx,
+        ia,
+        tpci.TDataConnected(0),
+        apci.DeviceDescriptorResponse(descriptor=0, value=0x07B0),
+    )
+    xknx.management.process(response)
+    assert await task == response
+    assert xknx.cemi_handler.send_telegram.call_args_list == [
+        call(_descriptor_read(xknx, ia, 0)),
+        call(_ack_to_device(xknx, ia, 0)),
+    ]
+    await conn.disconnect()
+
+
+async def test_nak_of_next_telegram_while_waiting_for_response() -> None:
+    """Test a NAK of SeqNoSend when no telegram awaits an ACK closes the connection."""
+    xknx = XKNX()
+    xknx.cemi_handler = AsyncMock()
+    ia = IndividualAddress("4.0.1")
+    conn = await xknx.management.connect(ia)
+    xknx.cemi_handler.send_telegram.reset_mock()
+
+    task = asyncio.create_task(
+        conn.request(payload=apci.DeviceDescriptorRead(descriptor=0))
+    )
+    await _settle()
+    xknx.management.process(_from_device(xknx, ia, tpci.TAck(0)))
+    await _settle()
+    # OPEN_IDLE, SeqNoSend is 1 -
+    # KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.3: E12/E13 -> A6
+    xknx.management.process(_from_device(xknx, ia, tpci.TNak(1)))
     with pytest.raises(ManagementConnectionError, match="no telegram awaits"):
         await task
     await _settle()
@@ -418,15 +481,21 @@ async def test_ack_while_waiting_for_response(control: tpci.TAck | tpci.TNak) ->
     await conn.disconnect()
 
 
-async def test_ack_without_sent_telegram() -> None:
-    """Test an ACK on an idle connection closes it, and its late telegrams are ignored."""
+async def test_nak_without_sent_telegram() -> None:
+    """Test a NAK of SeqNoSend on an idle connection closes it."""
     xknx = XKNX()
     xknx.cemi_handler = AsyncMock()
     ia = IndividualAddress("4.0.1")
     conn = await xknx.management.connect(ia)
     xknx.cemi_handler.send_telegram.reset_mock()
 
+    # an ACK and a NAK of another sequence number change nothing (E08, E11 -> A0)
     xknx.management.process(_from_device(xknx, ia, tpci.TAck(0)))
+    xknx.management.process(_from_device(xknx, ia, tpci.TNak(5)))
+    await _settle()
+    xknx.cemi_handler.send_telegram.assert_not_called()
+    # KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.3: OPEN_IDLE E12 -> A6
+    xknx.management.process(_from_device(xknx, ia, tpci.TNak(0)))
     await _settle()
     assert xknx.cemi_handler.send_telegram.call_args_list == [
         call(_disconnect(xknx, ia))
@@ -449,106 +518,55 @@ async def test_ack_without_sent_telegram() -> None:
     await conn.disconnect()
 
 
-async def _acknowledged_send(
-    xknx: XKNX, conn: P2PConnection, ia: IndividualAddress, seq: int
+async def test_late_ack_of_repeated_telegram_is_ignored(
+    time_travel: EventLoopClockAdvancer,
 ) -> None:
-    """Send a telegram and let the device acknowledge it."""
-    task = asyncio.create_task(
-        conn.send_data(payload=apci.DeviceDescriptorRead(descriptor=0))
-    )
-    await _settle()
-    xknx.management.process(_from_device(xknx, ia, tpci.TAck(seq)))
-    await task
-
-
-async def test_repeated_ack_while_waiting_is_ignored() -> None:
-    """Test a repeated ACK of the last telegram is ignored while the next waits."""
+    """Test the device acknowledging a telegram and its repetition keeps the request."""
     xknx = XKNX()
     xknx.cemi_handler = AsyncMock()
     ia = IndividualAddress("4.0.1")
-    conn = await xknx.management.connect(ia, ignore_repeated_acks=True)
+    conn = await xknx.management.connect(ia)
     xknx.cemi_handler.send_telegram.reset_mock()
-    await _acknowledged_send(xknx, conn, ia, 0)
 
+    task = asyncio.create_task(
+        conn.request(payload=apci.DeviceDescriptorRead(descriptor=0))
+    )
+    await _settle()
+    # the first ACK is late, so the telegram is repeated (E17 -> A9) ...
+    await time_travel(MANAGEMENT_ACK_TIMEOUT)
+    assert xknx.cemi_handler.send_telegram.call_count == 2
+    # ... and the device acknowledges both transmissions (A2, then E05 -> A3)
+    xknx.management.process(_from_device(xknx, ia, tpci.TAck(0)))
+    await _settle()
+    # OPEN_IDLE E09 -> A0 - KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.3
+    xknx.management.process(_from_device(xknx, ia, tpci.TAck(0)))
+    response = _from_device(
+        xknx,
+        ia,
+        tpci.TDataConnected(0),
+        apci.DeviceDescriptorResponse(descriptor=0, value=0x07B0),
+    )
+    xknx.management.process(response)
+    assert await task == response
+    assert xknx.cemi_handler.send_telegram.call_args_list == [
+        call(_descriptor_read(xknx, ia, 0))
+    ] * 2 + [call(_ack_to_device(xknx, ia, 0))]
+
+    # the repeated ACK arriving while the next telegram awaits its own:
+    # OPEN_WAIT E09 -> A0 - KNX v02 - TL Style 3 asymmetry removal AN210 - §2.2.1
     task = asyncio.create_task(
         conn.send_data(payload=apci.DeviceDescriptorRead(descriptor=0))
     )
     await _settle()
-    # the device acknowledges a repeated frame of telegram 0 again
     xknx.management.process(_from_device(xknx, ia, tpci.TAck(0)))
     await _settle()
     assert not task.done()
     xknx.management.process(_from_device(xknx, ia, tpci.TAck(1)))
     await task
-    assert xknx.cemi_handler.send_telegram.call_args_list == [
-        call(_descriptor_read(xknx, ia, 0)),
-        call(_descriptor_read(xknx, ia, 1)),
-    ]
-    await conn.disconnect()
-
-
-async def test_repeated_ack_on_idle_connection_is_ignored() -> None:
-    """Test a repeated ACK of the last telegram is ignored on an idle connection."""
-    xknx = XKNX()
-    xknx.cemi_handler = AsyncMock()
-    ia = IndividualAddress("4.0.1")
-    conn = await xknx.management.connect(ia, ignore_repeated_acks=True)
-    xknx.cemi_handler.send_telegram.reset_mock()
-    await _acknowledged_send(xknx, conn, ia, 0)
-
-    xknx.management.process(_from_device(xknx, ia, tpci.TAck(0)))
-    await _settle()
-    await _acknowledged_send(xknx, conn, ia, 1)
-    assert xknx.cemi_handler.send_telegram.call_args_list == [
-        call(_descriptor_read(xknx, ia, 0)),
-        call(_descriptor_read(xknx, ia, 1)),
-    ]
-    await conn.disconnect()
-
-
-@pytest.mark.parametrize(
-    ("ignore_repeated_acks", "control"),
-    [
-        pytest.param(False, tpci.TAck(0), id="repeated-ack-by-default"),
-        pytest.param(True, tpci.TAck(5), id="ack-of-another-telegram"),
-        pytest.param(True, tpci.TNak(0), id="nak-of-last-telegram"),
-    ],
-)
-async def test_other_ack_still_closes(
-    ignore_repeated_acks: bool, control: tpci.TAck | tpci.TNak
-) -> None:
-    """Test only a repeated ACK, and only with the option, keeps the connection."""
-    xknx = XKNX()
-    xknx.cemi_handler = AsyncMock()
-    ia = IndividualAddress("4.0.1")
-    conn = await xknx.management.connect(ia, ignore_repeated_acks=ignore_repeated_acks)
-    xknx.cemi_handler.send_telegram.reset_mock()
-    await _acknowledged_send(xknx, conn, ia, 0)
-
-    task = asyncio.create_task(
-        conn.send_data(payload=apci.DeviceDescriptorRead(descriptor=0))
-    )
-    await _settle()
-    # KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.1: OPEN_WAIT E09/E11 -> A6
-    xknx.management.process(_from_device(xknx, ia, control))
-    with pytest.raises(ManagementConnectionError, match="does not match"):
-        await task
-    await _settle()
     assert xknx.cemi_handler.send_telegram.call_args_list[-1] == call(
-        _disconnect(xknx, ia)
+        _descriptor_read(xknx, ia, 1)
     )
     await conn.disconnect()
-
-
-async def test_connection_context_passes_ignore_repeated_acks() -> None:
-    """Test the connection context manager hands the option to the connection."""
-    xknx = XKNX()
-    xknx.cemi_handler = AsyncMock()
-    ia = IndividualAddress("4.0.1")
-    async with xknx.management.connection(ia, ignore_repeated_acks=True) as conn:
-        assert conn.ignore_repeated_acks
-    async with xknx.management.connection(ia) as conn:
-        assert not conn.ignore_repeated_acks
 
 
 async def test_ack_from_other_device_is_ignored() -> None:
@@ -562,7 +580,7 @@ async def test_ack_from_other_device_is_ignored() -> None:
 
     task = asyncio.create_task(conn.send_data(apci.Restart()))
     await _settle()
-    # KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.1: E10/E14 stay in
+    # KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.3: E10/E14 stay in
     # OPEN_WAIT
     xknx.management.process(_from_device(xknx, other, tpci.TAck(0)))
     xknx.management.process(_from_device(xknx, other, tpci.TNak(0)))
@@ -604,14 +622,14 @@ async def test_nak_then_error_before_repetition() -> None:
     task = asyncio.create_task(conn.send_data(apci.Restart()))
     await _settle()
     xknx.management.process(_from_device(xknx, ia, tpci.TNak(0)))
-    xknx.management.process(_from_device(xknx, ia, tpci.TAck(3)))
-    with pytest.raises(ManagementConnectionRefused, match="is closed"):
+    xknx.management.process(_from_device(xknx, ia, tpci.TDisconnect()))
+    with pytest.raises(ManagementConnectionRefused, match="disconnected by the peer"):
         await task
     await _settle()
-    assert xknx.cemi_handler.send_telegram.call_args_list[-1] == call(
-        _disconnect(xknx, ia)
-    )
-    await conn.disconnect()
+    # not repeated - and A5 sends nothing
+    assert xknx.cemi_handler.send_telegram.call_count == 1
+    with pytest.raises(ManagementConnectionRefused):
+        await conn.disconnect()
 
 
 async def test_send_without_ack() -> None:
@@ -623,7 +641,7 @@ async def test_send_without_ack() -> None:
     xknx.cemi_handler.send_telegram.reset_mock()
 
     await conn.send_data(apci.Restart(), wait_for_ack=False)
-    # KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.1: OPEN_WAIT E08 -> A8
+    # KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.3: OPEN_WAIT E08 -> A8
     xknx.management.process(_from_device(xknx, ia, tpci.TAck(0)))
     await _settle()
     assert xknx.cemi_handler.send_telegram.call_count == 1
@@ -638,6 +656,196 @@ async def test_send_without_ack() -> None:
     with pytest.raises(ManagementConnectionRefused):
         await conn.send_data(apci.Restart(), wait_for_ack=False)
     await conn.disconnect()
+
+
+def _restart(xknx: XKNX, address: IndividualAddress, seq: int) -> Telegram:
+    """Return the A_Restart we send in a connection."""
+    return Telegram(
+        source_address=xknx.current_address,
+        destination_address=address,
+        tpci=tpci.TDataConnected(seq),
+        payload=apci.Restart(),
+    )
+
+
+@pytest.mark.parametrize(
+    ("wait_for_ack", "error"),
+    [
+        pytest.param(True, CommunicationError(""), id="communication-error"),
+        pytest.param(False, CommunicationError(""), id="no-ack-communication-error"),
+        pytest.param(False, ConfirmationError(""), id="no-ack-confirmation-error"),
+    ],
+)
+async def test_send_error_closes_connection(
+    wait_for_ack: bool, error: CommunicationError
+) -> None:
+    """Test a send error closes the connection, so no sequence number is left over."""
+    xknx = XKNX()
+    xknx.cemi_handler = AsyncMock()
+    ia = IndividualAddress("4.0.1")
+    conn = await xknx.management.connect(ia)
+    xknx.cemi_handler.send_telegram.reset_mock()
+
+    def send(telegram: Telegram) -> None:
+        if isinstance(telegram.tpci, tpci.TDataConnected):
+            raise error
+
+    xknx.cemi_handler.send_telegram.side_effect = send
+    with pytest.raises(ManagementConnectionError, match="Error while sending") as exc:
+        await conn.send_data(apci.Restart(), wait_for_ack=wait_for_ack)
+    assert exc.value.__cause__ is error
+    # A6 - the T_Disconnect was sent before `send_data()` raised
+    assert xknx.cemi_handler.send_telegram.call_args_list == [
+        call(_restart(xknx, ia, 0)),
+        call(_disconnect(xknx, ia)),
+    ]
+    with pytest.raises(ManagementConnectionRefused, match="is closed"):
+        await conn.send_data(apci.Restart())
+    xknx.cemi_handler.send_telegram.reset_mock()
+    await conn.disconnect()
+    xknx.cemi_handler.send_telegram.assert_not_called()
+
+
+async def test_send_error_after_peer_disconnect() -> None:
+    """Test a send error after the device closed the connection sends no T_Disconnect."""
+    xknx = XKNX()
+    xknx.cemi_handler = AsyncMock()
+    ia = IndividualAddress("4.0.1")
+    conn = await xknx.management.connect(ia)
+    xknx.cemi_handler.send_telegram.reset_mock()
+
+    def send(telegram: Telegram) -> None:
+        xknx.management.process(_from_device(xknx, ia, tpci.TDisconnect()))
+        raise CommunicationError("")
+
+    xknx.cemi_handler.send_telegram.side_effect = send
+    with pytest.raises(ManagementConnectionRefused, match="disconnected by the peer"):
+        await conn.send_data(apci.Restart())
+    # A5 sends nothing
+    assert xknx.cemi_handler.send_telegram.call_args_list == [
+        call(_restart(xknx, ia, 0))
+    ]
+    with pytest.raises(ManagementConnectionRefused):
+        await conn.disconnect()
+
+
+async def test_failed_t_disconnect_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    """Test a T_Disconnect of A6 that can not be sent is logged, not raised."""
+    xknx = XKNX()
+    xknx.cemi_handler = AsyncMock()
+    ia = IndividualAddress("4.0.1")
+    conn = await xknx.management.connect(ia)
+    xknx.cemi_handler.send_telegram.side_effect = CommunicationError("gone")
+
+    # OPEN_IDLE E12 -> A6
+    xknx.management.process(_from_device(xknx, ia, tpci.TNak(0)))
+    await conn.disconnect()
+    assert "4.0.1: sending the T_Disconnect failed: gone" in caplog.messages
+    assert ia not in xknx.management._connections
+
+
+async def test_connect_from_connected_device_is_ignored() -> None:
+    """Test a T_Connect of the connected device leaves the connection as it is."""
+    xknx = XKNX()
+    xknx.cemi_handler = AsyncMock()
+    ia = IndividualAddress("4.0.1")
+    other = IndividualAddress("4.0.2")
+    conn = await xknx.management.connect(ia)
+    xknx.cemi_handler.send_telegram.reset_mock()
+
+    # KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.3: E00 in OPEN_IDLE -> A0
+    xknx.management.process(_from_device(xknx, ia, tpci.TConnect()))
+    await _settle()
+    xknx.cemi_handler.send_telegram.assert_not_called()
+    # E01 -> A10: the T_Connect of another device is answered with a T_Disconnect
+    xknx.management.process(_from_device(xknx, other, tpci.TConnect()))
+    await _settle()
+    assert xknx.cemi_handler.send_telegram.call_args_list == [
+        call(Telegram(destination_address=other, tpci=tpci.TDisconnect()))
+    ]
+    await _acknowledged_send(xknx, conn, ia, 0)
+    await conn.disconnect()
+
+
+async def _acknowledged_send(
+    xknx: XKNX, conn: P2PConnection, ia: IndividualAddress, seq: int
+) -> None:
+    """Send a telegram and let the device acknowledge it."""
+    task = asyncio.create_task(
+        conn.send_data(payload=apci.DeviceDescriptorRead(descriptor=0))
+    )
+    await _settle()
+    xknx.management.process(_from_device(xknx, ia, tpci.TAck(seq)))
+    await task
+
+
+@pytest.mark.parametrize("path", ["process", "send_data"])
+async def test_reconnect_after_close_sends_t_disconnect_first(
+    xknx_no_interface: XKNX, time_travel: EventLoopClockAdvancer, path: str
+) -> None:
+    """Test the T_Disconnect of A6 leaves before the T_Connect of a new connection."""
+    xknx = xknx_no_interface
+    ia = IndividualAddress("4.0.1")
+    sent: list[tpci.TPCI] = []
+
+    async def send_cemi(cemi: CEMIFrame) -> None:
+        assert isinstance(cemi.data, CEMILData)
+        sent.append(cemi.data.tpci)
+        # the interface confirms every frame
+        asyncio.get_running_loop().call_soon(
+            xknx.cemi_handler.handle_cemi_frame,
+            CEMIFrame(code=CEMIMessageCode.L_DATA_CON, data=cemi.data),
+        )
+
+    xknx.knxip_interface.send_cemi.side_effect = send_cemi  # type: ignore[attr-defined]
+
+    async def read_with_retry() -> Telegram:
+        while True:
+            try:
+                async with xknx.management.connection(ia) as conn:
+                    return await conn.request(apci.DeviceDescriptorRead(descriptor=0))
+            except ManagementConnectionError:
+                continue
+
+    async def settle() -> None:
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    def from_device(tpdu: tpci.TPCI, payload: apci.APCI | None = None) -> None:
+        xknx.cemi_handler.telegram_received(_from_device(xknx, ia, tpdu, payload))
+
+    task = asyncio.create_task(read_with_retry())
+    await settle()
+    if path == "process":
+        # closed by `process()` while the request waits for its response:
+        # KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.3: OPEN_IDLE E12 -> A6
+        from_device(tpci.TAck(0))
+        await settle()
+        from_device(tpci.TNak(1))
+        first_attempt = [tpci.TDataConnected(0)]
+    else:
+        # closed by `send_data()`: no ACK after the last repetition, E18 -> A6
+        for _ in range(MANAGEMENT_MAX_REPETITIONS + 1):
+            await time_travel(MANAGEMENT_ACK_TIMEOUT)
+            await settle()
+        first_attempt = [tpci.TDataConnected(0)] * (MANAGEMENT_MAX_REPETITIONS + 1)
+    await settle()
+    assert sent == [
+        tpci.TConnect(),
+        *first_attempt,
+        tpci.TDisconnect(),
+        tpci.TConnect(),
+        tpci.TDataConnected(0),
+    ]
+
+    # the second attempt succeeds
+    from_device(tpci.TAck(0))
+    await settle()
+    response = apci.DeviceDescriptorResponse(descriptor=0, value=0x07B0)
+    from_device(tpci.TDataConnected(0), response)
+    assert (await task).payload == response
+    await settle()
+    assert sent[-2:] == [tpci.TAck(0), tpci.TDisconnect()]
 
 
 @pytest.mark.parametrize("acknowledged", [False, True])
@@ -658,7 +866,7 @@ async def test_peer_disconnect_wakes_request(
     if acknowledged:
         xknx.management.process(_from_device(xknx, ia, tpci.TAck(0)))
         await _settle()
-    # KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.1: E02 -> A5
+    # KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.3: E02 -> A5
     xknx.management.process(_from_device(xknx, ia, tpci.TDisconnect()))
     await _settle()
     # ended at once - not by the ACK or connection timeout

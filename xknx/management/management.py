@@ -73,6 +73,14 @@ class Management:
             )
             return
         if isinstance(telegram.tpci, TConnect):
+            if telegram.source_address in self._connections:
+                # KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.3: E00 in
+                # OPEN_IDLE and OPEN_WAIT -> A0, the connection stays as it is
+                logger.debug(
+                    "Ignoring T_Connect from %s, a connection to it is open.",
+                    telegram.source_address,
+                )
+                return
             # refuse incoming connections
             # TODO: handle incoming telegrams for connections
             # not initiated by us, connection-less and broadcast
@@ -94,22 +102,12 @@ class Management:
         logger.debug("Unhandled management telegram: %r", telegram)
 
     async def connect(
-        self,
-        address: IndividualAddress,
-        rate_limit: int = MANAGEMENT_RATE_LIMIT,
-        *,
-        ignore_repeated_acks: bool = False,
+        self, address: IndividualAddress, rate_limit: int = MANAGEMENT_RATE_LIMIT
     ) -> P2PConnection:
-        """
-        Open a point-to-point connection to a KNX device.
-
-        See `P2PConnection` for `ignore_repeated_acks`.
-        """
+        """Open a point-to-point connection to a KNX device."""
         if address in self._connections:
             raise ManagementConnectionError(f"Connection to {address} already exists.")
-        p2p_connection = P2PConnection(
-            self.xknx, address, rate_limit, ignore_repeated_acks=ignore_repeated_acks
-        )
+        p2p_connection = P2PConnection(self.xknx, address, rate_limit)
         try:
             await p2p_connection.connect()
         except ManagementConnectionError as exc:
@@ -144,20 +142,10 @@ class Management:
 
     @asynccontextmanager
     async def connection(
-        self,
-        address: IndividualAddress,
-        rate_limit: int = MANAGEMENT_RATE_LIMIT,
-        *,
-        ignore_repeated_acks: bool = False,
+        self, address: IndividualAddress, rate_limit: int = MANAGEMENT_RATE_LIMIT
     ) -> AsyncGenerator[P2PConnection, None]:
-        """
-        Provide a point-to-point connection to a KNX device.
-
-        See `P2PConnection` for `ignore_repeated_acks`.
-        """
-        conn = await self.connect(
-            address, rate_limit, ignore_repeated_acks=ignore_repeated_acks
-        )
+        """Provide a point-to-point connection to a KNX device."""
+        conn = await self.connect(address, rate_limit)
         try:
             yield conn
         finally:
@@ -495,9 +483,11 @@ class P2PConnection:
     """
     Class to manage a point-to-point connection with a KNX device.
 
-    The connection follows the client state machine of KNX v01.02.03 -
-    Transport Layer 03.03.04 - §5.4.1 (style 1, for clients that do not accept
-    a connection from the bus). The states of §5.1 map to:
+    The connection follows the client state machine of Style 3 of
+    KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.3
+    as amended by
+    KNX v02 - TL Style 3 asymmetry removal AN210 - §2.2.1.
+    The states of §5.1 map to:
 
     - CLOSED: before `connect()`, and after the device or the connection itself
       closed it (`_connected` is False).
@@ -506,36 +496,52 @@ class P2PConnection:
     - OPEN_WAIT: connected, `_sequence_awaiting_ack` holds SeqNoSend of the
       telegram awaiting its T_ACK.
 
-    A transport layer error - no T_ACK after the last repetition, a T_NAK after
-    it, or a T_ACK/T_NAK with an unexpected sequence number - closes the
-    connection with action A6 (§5.3): a T_Disconnect is sent to the device and
-    the waiting `send_data()` or `request()` raises. Later calls raise
+    A transport layer error closes the connection with action A6 (§5.3): no
+    T_ACK after the last repetition (E18), a T_NAK after it (E13), a T_NAK of
+    the next telegram while none awaits its T_ACK (E12 and E13 in OPEN_IDLE),
+    and an error while sending a T_Data_Connected. A T_Disconnect is sent to
+    the device, a waiting `send_data()` raises once it was sent, a `request()`
+    waiting for its response at once. Later calls raise
     `ManagementConnectionRefused`; `disconnect()` only unregisters the
-    connection then, as the T_Disconnect was sent already.
+    connection then, once the T_Disconnect was sent, so the T_Connect of a new
+    connection to the device follows it.
 
-    With `ignore_repeated_acks`, a T_ACK with the sequence number of the
-    telegram acknowledged last is ignored instead of closing the connection. A
-    device acknowledges a repeated T_Data_Connected again (E05 -> A3); when a
-    medium coupler or the interface repeats a frame whose layer 2
-    acknowledgement got lost, that second T_ACK can arrive while the next
-    telegram awaits its own (OPEN_WAIT: E09) or after it (OPEN_IDLE). The
-    state machine closes the connection then, which ends a download on such a
-    line. Any other T_ACK or T_NAK is handled as the state machine requires.
+    A T_ACK or T_NAK of another sequence number, and a T_ACK while no telegram
+    awaits one, are ignored (E08, E09 and E11 -> A0). AN210 changed E09 in
+    OPEN_WAIT from A6 to A0: such a T_ACK most probably is a repetition, e.g.
+    the device acknowledging both transmissions of a telegram that was
+    repeated after the acknowledge timeout.
+
+    Not implemented:
+
+    - E16: there is no connection timeout timer. A `request()` whose response
+      does not arrive raises `ManagementConnectionTimeout` after
+      `MANAGEMENT_CONNECTION_TIMEOUT` and leaves the connection open.
+    - E15 in OPEN_WAIT (A11): concurrent `send_data()` and `request()` calls
+      are not serialized. §5 allows no parallel services, so a caller must
+      not overlap them; the second call would take over the wait for the
+      T_ACK, and the first telegram's T_ACK would be ignored as E09.
+    - E26 in CLOSED (A15): `disconnect()` after the device closed the
+      connection raises `ManagementConnectionRefused` instead of only
+      confirming.
+    - E00 and E01 in CLOSED (A1): `Management.process()` refuses a
+      connection from the bus with a T_Disconnect.
     """
 
     __slots__ = (
         "_ack_waiter",
         "_closed_locally",
         "_connected",
+        "_disconnect_task",
         "_expected_sequence_number",
-        "_last_acked_sequence",
         "_last_response_time",
         "_rep_count",
+        "_repeats_telegram",
         "_response_waiter",
+        "_seq_no_send",
         "_sequence_awaiting_ack",
         "address",
         "disconnect_hook",
-        "ignore_repeated_acks",
         "rate_limit",
         "sequence_number",
         "xknx",
@@ -546,28 +552,29 @@ class P2PConnection:
         xknx: XKNX,
         address: IndividualAddress,
         rate_limit: int = MANAGEMENT_RATE_LIMIT,
-        *,
-        ignore_repeated_acks: bool = False,
     ) -> None:
         """Initialize P2PConnection class."""
         self.xknx = xknx
         self.address = address
         self.disconnect_hook: Callable[[], None]
         self.rate_limit = rate_limit
-        self.ignore_repeated_acks = ignore_repeated_acks
 
         self.sequence_number = self._sequence_number_generator()
         self._expected_sequence_number = 0
         self._connected = False
         # the connection closed itself (action A6) - the device was sent a
-        # T_Disconnect already
+        # T_Disconnect, or is being sent it by `_disconnect_task`
         self._closed_locally = False
+        self._disconnect_task: asyncio.Task[None] | None = None
         # SeqNoSend of the T_Data_Connected awaiting its T_ACK (OPEN_WAIT)
         self._sequence_awaiting_ack: int | None = None
+        # SeqNoSend in OPEN_IDLE: the sequence number of the next telegram
+        self._seq_no_send = 0
         # repetitions of that telegram - rep_count of §5
         self._rep_count = 0
-        # SeqNoSend of the telegram the device acknowledged last
-        self._last_acked_sequence: int | None = None
+        # `send_data()` repeats that telegram on a T_NAK - not with
+        # `wait_for_ack=False`
+        self._repeats_telegram = True
 
         self._last_response_time: float = 0
 
@@ -615,13 +622,19 @@ class P2PConnection:
 
         Raises `ManagementConnectionRefused` if the device closed the connection
         before. If the connection closed itself after a transport layer error,
-        the T_Disconnect was sent then - it is only unregistered here, without
-        raising, so the error that closed it is the one the caller sees.
+        it sent its T_Disconnect then - it is only unregistered here, without
+        raising, so the error that closed it is the one the caller sees. That
+        happens once the T_Disconnect was sent, so the T_Connect of a new
+        connection to the device can not overtake it.
         """
         if not self._connected:
-            self.disconnect_hook()  # remove connection from management class
             if self._closed_locally:
+                try:
+                    await self._disconnect_sent()
+                finally:
+                    self.disconnect_hook()  # remove connection from management class
                 return
+            self.disconnect_hook()  # remove connection from management class
             raise ManagementConnectionRefused(
                 "Management connection disconnected by the peer."
             )
@@ -671,8 +684,8 @@ class P2PConnection:
         """
         End the waits for an ACK and for a response with `error`.
 
-        This is the T_Disconnect.ind to the user of actions A5 and A6 - KNX
-        v01.02.03 - Transport Layer 03.03.04 - §5.3.
+        This is the T_Disconnect.ind to the user of actions A5 and A6 -
+        KNX v01.02.03 - Transport Layer 03.03.04 - §5.3.
         """
         for waiter in (self._ack_waiter, self._response_waiter):
             if waiter is not None and not waiter.done():
@@ -689,12 +702,16 @@ class P2PConnection:
         T_Disconnect with priority system and sequence number 0 to the device,
         a T_Disconnect.ind to the user - here `error` for whoever waits - and
         go to CLOSED.
+
+        The T_Disconnect is sent by `_disconnect_task`. It is started before
+        the waiters are woken, and `send_data()` and `disconnect()` wait for
+        it, so the T_Connect of a new connection to the device can not be sent
+        before it.
         """
         logger.warning("%s: %s Closing the connection.", self.address, error)
         self._connected = False
         self._closed_locally = True
         self._sequence_awaiting_ack = None
-        self._wake_waiters(error)
         # individually addressed telegrams are sent with priority system, the
         # unnumbered T_Disconnect carries sequence number 0
         disconnect = Telegram(
@@ -702,61 +719,96 @@ class P2PConnection:
             source_address=self.xknx.current_address,
             tpci=TDisconnect(),
         )
-        self.xknx.task_registry.background(
-            self.xknx.cemi_handler.send_telegram(disconnect)
-        )
+        self._disconnect_task = asyncio.create_task(self._send_disconnect(disconnect))
+        self._wake_waiters(error)
+
+    async def _send_disconnect(self, disconnect: Telegram) -> None:
+        """Send the T_Disconnect of action A6."""
+        try:
+            await self.xknx.cemi_handler.send_telegram(disconnect)
+        except CommunicationError as exc:
+            # the connection is closed on our side anyway
+            logger.warning("%s: sending the T_Disconnect failed: %s", self.address, exc)
+
+    async def _disconnect_sent(self) -> None:
+        """Wait until the T_Disconnect of action A6 was sent, if there is one."""
+        if self._disconnect_task is not None:
+            # a cancelled caller must not cancel the T_Disconnect
+            await asyncio.shield(self._disconnect_task)
 
     def _process_ack(self, ack: TAck | TNak) -> None:
         """
         Process a T_ACK or T_NAK from the device.
 
-        KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.1, events E08 and E09
-        (T_ACK) and E11 to E13 (T_NAK) of §5.2. E10 and E14 - a T_ACK or T_NAK
-        from another source address, ignored in OPEN_IDLE and OPEN_WAIT - never
-        reach the connection, as `Management.process()` hands it only the
-        telegrams of its device.
+        Events E08, E09 (T_ACK) and E11 to E13 (T_NAK) of §5.2 in Style 3 of
+        KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.3
+        as amended by
+        KNX v02 - TL Style 3 asymmetry removal AN210 - §2.2.1:
+
+        - OPEN_WAIT: the T_ACK of the sent telegram confirms it (E08 -> A8).
+          Its T_NAK repeats it (E12 -> A9), after the last repetition it closes
+          the connection (E13 -> A6). A T_ACK or T_NAK of another sequence
+          number is ignored (E09, E11 -> A0).
+        - OPEN_IDLE: a T_ACK is ignored (E08, E09 -> A0), and so is a T_NAK of
+          another sequence number than SeqNoSend (E11 -> A0). A T_NAK of
+          SeqNoSend - of the telegram not sent yet - closes the connection
+          (E12, E13 -> A6).
+
+        E10 and E14 - a T_ACK or T_NAK from another source address, ignored in
+        OPEN_IDLE and OPEN_WAIT - never reach the connection, as
+        `Management.process()` hands it only the telegrams of its device.
         """
-        name = "ACK" if isinstance(ack, TAck) else "NAK"
+        sequence_number = ack.sequence_number
         awaited = self._sequence_awaiting_ack
-        if (
-            self.ignore_repeated_acks
-            and isinstance(ack, TAck)
-            and ack.sequence_number == self._last_acked_sequence
-            and ack.sequence_number != awaited
-        ):
-            logger.debug(
-                "%s: ignored repeated ACK %d of the telegram acknowledged last",
-                self.address,
-                ack.sequence_number,
-            )
-            return
-        if awaited is None:
-            # OPEN_IDLE: E08, E09, E11, E12 and E13 -> A6
-            self._close(
-                ManagementConnectionError(
-                    f"Received {name} {ack.sequence_number} while no telegram "
-                    "awaits an acknowledgement."
-                )
-            )
-            return
-        if ack.sequence_number != awaited:
-            # OPEN_WAIT: E09 and E11 -> A6
-            self._close(
-                ManagementConnectionError(
-                    f"{name} sequence number {ack.sequence_number} does not match "
-                    f"sequence number {awaited} of the sent telegram."
-                )
-            )
-            return
         if isinstance(ack, TAck):
+            if sequence_number != awaited:
+                # E08 and E09 in OPEN_IDLE, E09 in OPEN_WAIT -> A0
+                logger.debug(
+                    "%s: ignoring ACK %d, %s",
+                    self.address,
+                    sequence_number,
+                    "no telegram awaits an acknowledgement"
+                    if awaited is None
+                    else f"telegram {awaited} awaits its acknowledgement",
+                )
+                return
             # E08 -> A8: OPEN_IDLE
             self._sequence_awaiting_ack = None
-            self._last_acked_sequence = awaited
-        elif self._rep_count >= MANAGEMENT_MAX_REPETITIONS:
-            # E13 -> A6
+            self._seq_no_send = awaited + 1 & 0xF
+        elif awaited is None:
+            if sequence_number != self._seq_no_send:
+                # E11 -> A0
+                logger.debug(
+                    "%s: ignoring NAK %d, no telegram awaits an acknowledgement",
+                    self.address,
+                    sequence_number,
+                )
+                return
+            # E12 and E13 -> A6
             self._close(
                 ManagementConnectionError(
-                    f"Received NAK {ack.sequence_number} after "
+                    f"Received NAK {sequence_number} while no telegram awaits "
+                    "an acknowledgement."
+                )
+            )
+            return
+        elif sequence_number != awaited:
+            # E11 -> A0
+            logger.debug(
+                "%s: ignoring NAK %d, telegram %d awaits its acknowledgement",
+                self.address,
+                sequence_number,
+                awaited,
+            )
+            return
+        elif (
+            not self._repeats_telegram or self._rep_count >= MANAGEMENT_MAX_REPETITIONS
+        ):
+            # E13 -> A6 - a telegram sent with `wait_for_ack=False` is not
+            # repeated, so a NAK of it is handled like one of the last repetition
+            self._close(
+                ManagementConnectionError(
+                    f"Received NAK {sequence_number} after "
                     f"{self._rep_count} repetitions of the telegram."
                 )
             )
@@ -777,7 +829,7 @@ class P2PConnection:
             )
             return
         if isinstance(telegram.tpci, TDisconnect):
-            # KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.1: E02 -> A5
+            # KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.3: E02 -> A5
             logger.info("%s disconnected management session.", self.address)
             self._connected = False
             self._sequence_awaiting_ack = None
@@ -839,16 +891,23 @@ class P2PConnection:
         telegram. It is repeated up to `MANAGEMENT_MAX_REPETITIONS` times, each
         after `MANAGEMENT_ACK_TIMEOUT` without an ACK or right after a NAK. The
         response itself still has to be processed by `_receive` before sending
-        the next telegram. Set `wait_for_ack=False` for commands the device
-        doesn't ACK back - the telegram is not repeated then.
+        the next telegram.
 
-        KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.1: if the device still
-        doesn't ACK the telegram after the last repetition (E18), NAKs it after
-        the last repetition (E13), or ACKs or NAKs another sequence number (E09,
-        E11), the connection is closed (A6): a T_Disconnect is sent to the device
-        and this raises `ManagementConnectionTimeout` for the missing ACK,
-        `ManagementConnectionError` otherwise. A closed connection raises
-        `ManagementConnectionRefused`.
+        Set `wait_for_ack=False` for commands the device doesn't ACK back. The
+        telegram is neither repeated nor waited for: there is no acknowledge
+        timeout (E17, E18) for it, so the connection stays in OPEN_WAIT until
+        the device acknowledges it, and a NAK of it closes the connection. That
+        is fine for a telegram after which the connection is closed anyway,
+        e.g. the A_Restart of `dm_restart_r_co`.
+
+        KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.3: if the device still
+        doesn't ACK the telegram after the last repetition (E18) or NAKs it
+        after the last repetition (E13), the connection is closed (A6). So it
+        is if sending the telegram fails - an error of the interface, or no
+        L_Data.con with `wait_for_ack=False`. A T_Disconnect is sent to the
+        device, and once it was sent this raises `ManagementConnectionTimeout`
+        for the missing ACK, `ManagementConnectionError` otherwise. A closed
+        connection raises `ManagementConnectionRefused`.
         """
         if not self._connected:
             raise self._closed_error()
@@ -862,27 +921,46 @@ class P2PConnection:
         # A7: OPEN_WAIT until the device acknowledges `seq_num`
         self._sequence_awaiting_ack = seq_num
         self._rep_count = 0
-        if not wait_for_ack:
-            # nothing repeats this telegram, so a NAK for it is E13
-            self._rep_count = MANAGEMENT_MAX_REPETITIONS
-            await self.xknx.cemi_handler.send_telegram(telegram)
-            return
+        self._repeats_telegram = wait_for_ack
+        try:
+            if not wait_for_ack:
+                await self.xknx.cemi_handler.send_telegram(telegram)
+                return
+            await self._send_repeated(telegram, seq_num)
+        except CommunicationError as exc:
+            error = self._send_failed()
+            await self._disconnect_sent()
+            raise error from exc
+        except ManagementConnectionError:
+            await self._disconnect_sent()
+            raise
 
+    def _send_failed(self) -> ManagementConnectionError:
+        """Close the connection after a send error (A6) - return the error to raise."""
+        if not self._connected:
+            # closed meanwhile, by the device or by a NAK
+            return self._closed_error()
+        error = ManagementConnectionError("Error while sending Telegram")
+        self._close(error)
+        return error
+
+    async def _send_repeated(self, telegram: Telegram, seq_num: int) -> None:
+        """Send `telegram` until the device ACKs it - A7, E12/E17 -> A9, E08 -> A8."""
         try:
             while True:
                 # on timeout the Future is cancelled so create a new one
                 self._ack_waiter = asyncio.get_running_loop().create_future()
                 ack = await self._send_awaiting_ack(telegram, self._ack_waiter)
-                if ack is None:
+                if isinstance(ack, str):
                     if self._rep_count >= MANAGEMENT_MAX_REPETITIONS:
                         # E18 -> A6
                         error = ManagementConnectionTimeout(
                             "No ACK received for repeated telegram."
                         )
                         self._close(error)
-                        raise error from None
+                        raise error
                     # E17 -> A9
-                    reason = "timeout while waiting for ACK"
+                    reason = ack
                 else:
                     if isinstance(ack, TAck):
                         # E08 -> A8
@@ -904,18 +982,18 @@ class P2PConnection:
                     self._rep_count,
                     MANAGEMENT_MAX_REPETITIONS,
                 )
-        except CommunicationError as exc:
-            raise ManagementConnectionError("Error while sending Telegram") from exc
         finally:
             self._ack_waiter = None
 
     async def _send_awaiting_ack(
         self, telegram: Telegram, ack_waiter: asyncio.Future[TAck | TNak]
-    ) -> TAck | TNak | None:
+    ) -> TAck | TNak | str:
         """
-        Send `telegram` and wait for the device's ACK or NAK - None without one.
+        Send `telegram` and wait for the device's ACK or NAK.
 
-        KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.1: the local confirmation
+        Without one, the reason to repeat the telegram is returned.
+
+        KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.3: the local confirmation
         of a T_Data_Connected changes nothing in OPEN_WAIT (E22, action A0). A
         telegram the interface didn't confirm is repeated like any other the
         device didn't acknowledge, once the acknowledge timeout passed (E17) -
@@ -926,16 +1004,13 @@ class P2PConnection:
             await self.xknx.cemi_handler.send_telegram(telegram)
         except ConfirmationError:
             if not ack_waiter.done():
-                logger.info(
-                    "%s: the interface didn't confirm the telegram.", self.address
-                )
-                return None
+                return "the interface didn't confirm the telegram"
             return ack_waiter.result()
         try:
             async with asyncio.timeout(MANAGEMENT_ACK_TIMEOUT):
                 return await ack_waiter
         except TimeoutError:
-            return None
+            return "timeout while waiting for ACK"
 
     async def _receive(self, expected_payload: type[APCI] | None) -> Telegram:
         """Wait for a telegram from the KNX device."""
