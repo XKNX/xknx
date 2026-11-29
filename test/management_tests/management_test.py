@@ -17,6 +17,7 @@ from xknx.exceptions import (
 from xknx.management.management import (
     MANAGEMENT_ACK_TIMEOUT,
     MANAGEMENT_CONNECTION_TIMEOUT,
+    MANAGEMENT_MAX_QUEUED_RESPONSES,
     MANAGEMENT_MAX_REPETITIONS,
 )
 from xknx.telegram import (
@@ -248,6 +249,8 @@ async def test_incoming_sequence_numbers() -> None:
     individual_address = IndividualAddress("4.0.10")
     connection = await xknx.management.connect(individual_address)
     xknx.cemi_handler.send_telegram.reset_mock()
+    # as while a request waits for its response
+    connection._request_pending = True
 
     def incoming(sequence_number: int) -> Telegram:
         return Telegram(
@@ -612,7 +615,7 @@ _PROPERTY_WRITE = apci.PropertyValueWrite(
 _PROPERTY_RESPONSE = apci.PropertyValueResponse(
     object_index=1, property_id=5, count=1, start_index=1, data=b"\x02"
 )
-# a second response to a memory read that was sent again after a lost ACK
+# the late response to a memory read that timed out
 _LATE_MEMORY_RESPONSE = apci.MemoryResponse(address=0x4003, data=bytes(10))
 
 
@@ -702,18 +705,128 @@ async def test_p2p_request_after_back_to_back_responses() -> None:
     assert not conn._response_waiter.done()
 
 
-async def test_p2p_request_drops_all_responses_received_before_it() -> None:
-    """Test that every response received while no request waited is dropped."""
+async def test_p2p_request_drops_telegrams_left_from_the_previous_request() -> None:
+    """Test that a telegram queued behind a response answers no later request."""
     xknx = XKNX()
     xknx.cemi_handler = AsyncMock()
     ia = IndividualAddress("4.0.1")
     conn = await xknx.management.connect(ia, rate_limit=0)
+
+    task = asyncio.create_task(conn.request(_PROPERTY_WRITE))
+    await asyncio.sleep(0)
+    xknx.management.process(_connected_telegram(ia, tpci.TAck(0)))
+    xknx.management.process(
+        _connected_telegram(ia, tpci.TDataConnected(0), _PROPERTY_RESPONSE)
+    )
+    stale = apci.PropertyValueResponse(
+        object_index=1, property_id=5, count=1, start_index=1, data=b"\x01"
+    )
+    xknx.management.process(_connected_telegram(ia, tpci.TDataConnected(1), stale))
+    assert (await task).payload == _PROPERTY_RESPONSE
+    assert conn._response_waiter.result().payload == stale
+
+    task = asyncio.create_task(conn.request(_PROPERTY_WRITE))
+    await asyncio.sleep(0)
+    xknx.management.process(_connected_telegram(ia, tpci.TAck(1)))
+    await asyncio.sleep(0)
+    assert not task.done()
+    xknx.management.process(
+        _connected_telegram(ia, tpci.TDataConnected(2), _PROPERTY_RESPONSE)
+    )
+    assert (await task).payload == _PROPERTY_RESPONSE
+
+
+async def test_p2p_request_keeps_the_latest_back_to_back_telegrams() -> None:
+    """Test that the queue behind the waiting request is bounded, keeping the latest."""
+    xknx = XKNX()
+    xknx.cemi_handler = AsyncMock()
+    ia = IndividualAddress("4.0.1")
+    conn = await xknx.management.connect(ia, rate_limit=0)
+
+    task = asyncio.create_task(conn.request(_PROPERTY_WRITE))
+    await asyncio.sleep(0)
+    xknx.management.process(_connected_telegram(ia, tpci.TAck(0)))
+    skipped = MANAGEMENT_MAX_QUEUED_RESPONSES + 5
+    for sequence_number in range(skipped):
+        xknx.management.process(
+            _connected_telegram(
+                ia, tpci.TDataConnected(sequence_number & 0xF), _LATE_MEMORY_RESPONSE
+            )
+        )
+    xknx.management.process(
+        _connected_telegram(ia, tpci.TDataConnected(skipped & 0xF), _PROPERTY_RESPONSE)
+    )
+    assert len(conn._queued_responses) == MANAGEMENT_MAX_QUEUED_RESPONSES
+    assert (await task).payload == _PROPERTY_RESPONSE
+
+
+async def test_p2p_request_refused_by_a_disconnect_behind_a_skipped_telegram() -> None:
+    """Test that a T_Disconnect right behind a skipped telegram ends the request."""
+    xknx = XKNX()
+    xknx.cemi_handler = AsyncMock()
+    ia = IndividualAddress("4.0.1")
+    conn = await xknx.management.connect(ia, rate_limit=0)
+
+    task = asyncio.create_task(conn.request(_PROPERTY_WRITE))
+    await asyncio.sleep(0)
+    xknx.management.process(_connected_telegram(ia, tpci.TAck(0)))
+    await asyncio.sleep(0)
+    # both handled before the request runs again
+    xknx.management.process(
+        _connected_telegram(ia, tpci.TDataConnected(0), _LATE_MEMORY_RESPONSE)
+    )
+    xknx.management.process(_connected_telegram(ia, tpci.TDisconnect()))
+    await asyncio.sleep(0)
+    assert task.done()
+    with pytest.raises(ManagementConnectionRefused):
+        await task
+
+
+async def test_p2p_request_takes_a_response_received_before_a_disconnect() -> None:
+    """Test that a response queued before a T_Disconnect still answers the request."""
+    xknx = XKNX()
+    xknx.cemi_handler = AsyncMock()
+    ia = IndividualAddress("4.0.1")
+    conn = await xknx.management.connect(ia, rate_limit=0)
+
+    task = asyncio.create_task(conn.request(_PROPERTY_WRITE))
+    await asyncio.sleep(0)
+    xknx.management.process(_connected_telegram(ia, tpci.TAck(0)))
+    await asyncio.sleep(0)
     xknx.management.process(
         _connected_telegram(ia, tpci.TDataConnected(0), _LATE_MEMORY_RESPONSE)
     )
     xknx.management.process(
         _connected_telegram(ia, tpci.TDataConnected(1), _PROPERTY_RESPONSE)
     )
+    xknx.management.process(_connected_telegram(ia, tpci.TDisconnect()))
+    assert (await task).payload == _PROPERTY_RESPONSE
+
+
+async def test_p2p_request_drops_all_responses_received_before_it(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test that every response received while no request waited is dropped."""
+    xknx = XKNX()
+    xknx.cemi_handler = AsyncMock()
+    ia = IndividualAddress("4.0.1")
+    conn = await xknx.management.connect(ia, rate_limit=0)
+    with caplog.at_level("WARNING", logger="xknx.management"):
+        xknx.management.process(
+            _connected_telegram(ia, tpci.TDataConnected(0), _LATE_MEMORY_RESPONSE)
+        )
+        xknx.management.process(
+            _connected_telegram(ia, tpci.TDataConnected(1), _PROPERTY_RESPONSE)
+        )
+    assert [record.getMessage() for record in caplog.records] == [
+        f"Received unexpected point-to-point telegram for {ia}: {telegram}"
+        for telegram in (
+            _connected_telegram(ia, tpci.TDataConnected(0), _LATE_MEMORY_RESPONSE),
+            _connected_telegram(ia, tpci.TDataConnected(1), _PROPERTY_RESPONSE),
+        )
+    ]
+    assert not conn._response_waiter.done()
+    assert not conn._queued_responses
 
     task = asyncio.create_task(conn.request(_PROPERTY_WRITE))
     await asyncio.sleep(0)
@@ -1064,6 +1177,8 @@ async def test_connectionless_alongside_connection() -> None:
     )
 
     conn = await xknx.management.connect(ia)
+    # as while a request on the connection waits for its response
+    conn._request_pending = True
     async with xknx.management.connectionless(ia, rate_limit=0) as connectionless:
         task = asyncio.create_task(
             connectionless.request(apci.DeviceDescriptorRead(descriptor=0))

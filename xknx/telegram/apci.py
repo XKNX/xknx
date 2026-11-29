@@ -509,7 +509,10 @@ class APCIRequest(_APCIWithResponse[APCIResponseT], ABC):
         address or Property, as the remote application answers with the values
         of the request - KNX v02.01.01 - Application Layer 03.03.07 - §3.4,
         §3.5. A late response to an earlier request, e.g. one repeated after a
-        timeout, is no response to this one then.
+        timeout, is no response to this one then. A late response to an earlier
+        request with the same address or Property can not be told apart and is
+        accepted, e.g. the answer to a timed out read of the Property this
+        request reads again.
         """
         return isinstance(payload, self.RESPONSE_TYPE)
 

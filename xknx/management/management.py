@@ -45,6 +45,27 @@ MANAGEMENT_MAX_REPETITIONS = 3
 MANAGEMENT_CONNECTION_TIMEOUT = 6
 # telegrams per second a point-to-point connection sends at most
 MANAGEMENT_RATE_LIMIT = 20
+# telegrams a `P2PConnection` keeps while its request waits for the response;
+# the oldest is dropped beyond that
+MANAGEMENT_MAX_QUEUED_RESPONSES = 16
+
+
+def _is_response(request: APCI, telegram: Telegram) -> bool:
+    """
+    Return whether `telegram` answers `request`.
+
+    For an `APCIRequest` that is a telegram its `is_response()` accepts - any
+    other is logged as skipped. Any telegram answers another payload.
+    """
+    if not isinstance(request, APCIRequest) or request.is_response(telegram.payload):
+        return True
+    logger.debug(
+        "%s: ignoring %s, it is no response to %s",
+        telegram.source_address,
+        telegram.payload,
+        request,
+    )
+    return False
 
 
 class Management:
@@ -467,15 +488,7 @@ class P2PConnectionless:
             await self.send(payload)
             async with aclosing(self.receive(expected, timeout=timeout)) as telegrams:
                 async for telegram in telegrams:
-                    if isinstance(payload, APCIRequest) and not payload.is_response(
-                        telegram.payload
-                    ):
-                        logger.debug(
-                            "%s: ignoring %s, it is no response to %s",
-                            self.address,
-                            telegram.payload,
-                            payload,
-                        )
+                    if not _is_response(payload, telegram):
                         continue
                     self._last_response_time = time.time()
                     return telegram
@@ -491,6 +504,7 @@ class P2PConnection:
         "_expected_sequence_number",
         "_last_response_time",
         "_queued_responses",
+        "_request_pending",
         "_response_waiter",
         "address",
         "disconnect_hook",
@@ -506,8 +520,6 @@ class P2PConnection:
         rate_limit: int = MANAGEMENT_RATE_LIMIT,
     ) -> None:
         """Initialize P2PConnection class."""
-        # telegrams received while `_response_waiter` already holds one, in order
-        self._queued_responses: deque[Telegram] = deque()
         self.xknx = xknx
         self.address = address
         self.disconnect_hook: Callable[[], None]
@@ -523,6 +535,12 @@ class P2PConnection:
         self._response_waiter: asyncio.Future[Telegram] = (
             asyncio.get_event_loop().create_future()
         )
+        # telegrams received while `_response_waiter` already holds one, in order
+        self._queued_responses: deque[Telegram] = deque(
+            maxlen=MANAGEMENT_MAX_QUEUED_RESPONSES
+        )
+        # whether a `request()` waits for its response
+        self._request_pending = False
 
     @staticmethod
     def _sequence_number_generator() -> Generator[int, None, None]:
@@ -644,6 +662,13 @@ class P2PConnection:
                 self._expected_sequence_number,
             )
             return
+        if not self._request_pending:
+            logger.warning(
+                "Received unexpected point-to-point telegram for %s: %s",
+                self.address,
+                telegram,
+            )
+            return
         if self._response_waiter.done():
             # e.g. a late response to an earlier request right before the
             # response the waiting request is after - keep it for `_receive()`
@@ -720,11 +745,11 @@ class P2PConnection:
 
     def _discard_unclaimed_responses(self, payload: APCI) -> None:
         """
-        Drop the responses that arrived while no request waited for one.
+        Drop the telegrams left from the previous request.
 
-        They answer an earlier request - e.g. a second response to one that was
-        sent again after its acknowledgement got lost - not the one about to be
-        sent.
+        These arrived behind its response or after its timeout. They answer an
+        earlier request - e.g. the late response to a request that timed out,
+        after the caller sent it again - not the one about to be sent.
         """
         waiter = self._response_waiter
         if not waiter.done():
@@ -753,8 +778,10 @@ class P2PConnection:
         Wait for the response of the KNX device to `request`.
 
         For an `APCIRequest` a telegram that `request.is_response()` does not
-        accept is skipped, and the wait goes on until the timeout. Otherwise the
-        first telegram is returned.
+        accept is skipped, and the wait goes on until the timeout - or ends with
+        `ManagementConnectionRefused` once the device has disconnected and no
+        telegram received before that is left. Otherwise the first telegram is
+        returned.
         """
         expected = request.RESPONSE_TYPE if isinstance(request, APCIRequest) else None
         deadline = asyncio.get_running_loop().time() + MANAGEMENT_CONNECTION_TIMEOUT
@@ -768,16 +795,14 @@ class P2PConnection:
                 ) from None
             finally:
                 self._renew_response_waiter()
-            if not isinstance(request, APCIRequest) or request.is_response(
-                telegram.payload
-            ):
+            if _is_response(request, telegram):
                 return telegram
-            logger.debug(
-                "%s: ignoring %s, it is no response to %s",
-                self.address,
-                telegram.payload,
-                request,
-            )
+            if not self._connected and not self._response_waiter.done():
+                # the T_Disconnect arrived while the waiter held the skipped
+                # telegram, so it could not fail the waiter
+                raise ManagementConnectionRefused(
+                    "Management connection disconnected by the peer."
+                )
 
     @overload
     async def request(
@@ -791,10 +816,13 @@ class P2PConnection:
 
         If the payload is an `APCIRequest`, the response is the first telegram
         its `is_response()` accepts - one of its `RESPONSE_TYPE`, naming the same
-        address or Property - and any other telegram is skipped. A response that
-        arrived before the request was sent is dropped, as it answers an earlier
-        one. Otherwise the first telegram from the device is returned. Raises
+        address or Property - and any other telegram is skipped. Otherwise the
+        first telegram from the device is returned. Raises
         `ManagementConnectionTimeout` if no response arrives in time.
+
+        A telegram that arrives while no request waits is dropped with a
+        warning, as it answers none, and so are the telegrams left from the
+        previous request.
         """
         if not self._connected:
             raise ManagementConnectionRefused(
@@ -809,7 +837,11 @@ class P2PConnection:
                 await asyncio.sleep(wait_time - time_diff)
 
         self._discard_unclaimed_responses(payload)
-        await self.send_data(payload)
-        response = await self._receive(payload)
+        self._request_pending = True
+        try:
+            await self.send_data(payload)
+            response = await self._receive(payload)
+        finally:
+            self._request_pending = False
         self._last_response_time = time.time()
         return response
