@@ -12,17 +12,28 @@ xknx's management talks to devices with L_Data telegrams and a transport layer o
 own. `TransportLayerMapping` turns these into cEMI Transport Layer messages and back:
 
 * T_Data_Connected and T_Data_Individual go to the device with their APDU.
-* T_Connect, T_Disconnect and T_ACK/T_NAK stay local: the cEMI server connects when the
-  communication mode is set (§3.5.4.2.2), and sequencing is not applicable on USB
-  (§3.5.4.2.4). Each T_Data_Connected is acknowledged locally, as the server confirms
-  it after the USB transfer (§3.5.4.2.3).
+* The cEMI server holds the connection to the device: it connects when PID_COMM_MODE is
+  set to the cEMI Transport Layer (§3.5.4.2.2) and disconnects when it is set to
+  anything else, e.g. "no layer" (§3.5.4.2.6 b; KNX v01.04.02 - External Message
+  Interface 03.06.03 - §4.2.2.4.2 Table 17 note b). So xknx's T_Disconnect sets "no
+  layer" and the next T_Connect sets the cEMI Transport Layer again: the device sees
+  each of xknx's connections as one of its own (see `USBTunnel`). Both are confirmed
+  locally.
+* T_ACK/T_NAK stay local: sequencing is not applicable on USB (§3.5.4.2.4). Each
+  T_Data_Connected is acknowledged locally, as the server confirms it after the USB
+  transfer (§3.5.4.2.3).
 * Every request gets its L_Data.con locally, for the same reason.
 * What the device sends is passed on as L_Data.ind from the device, a T_Data_Connected
-  with the sequence numbers xknx's transport layer expects.
+  with the sequence numbers xknx's transport layer expects. A T_Data_Connected that
+  arrives while xknx has no connection open, e.g. a late answer to one that was
+  closed, is dropped.
+* When the server ends the connection on its own (reset, time-out, another mode), a
+  T_Disconnect from the device is passed on (`disconnect_indication()`).
 """
 
 from __future__ import annotations
 
+from enum import Enum, auto
 from typing import Final
 
 from xknx.cemi import CEMIMessageCode
@@ -65,20 +76,73 @@ _T_DISCONNECT: Final = 0x81
 _T_ACK: Final = 0xC2
 
 
+class ServerConnection(Enum):
+    """The cEMI server's transport layer connection to its device."""
+
+    # set up by the setup, not used by any of xknx's connections yet
+    NEW = auto()
+    # used by one of xknx's connections
+    USED = auto()
+    # ended by xknx's T_Disconnect: PID_COMM_MODE is "no layer"
+    ENDED = auto()
+
+
 class TransportLayerMapping:
     """Map the L_Data telegrams of xknx's management to the cEMI Transport Layer of a device."""
 
-    __slots__ = ("_receive_sequence", "device_address")
+    __slots__ = (
+        "_receive_sequence",
+        "connected",
+        "device_address",
+        "server_connection",
+    )
 
     def __init__(self, device_address: IndividualAddress | None) -> None:
         """
-        Initialize the mapping.
+        Initialize the mapping, for a new connection of the cEMI server to its device.
 
         `device_address` is the individual address of the interface's device; when it is
         unknown, the one the management connects to is taken.
         """
         self.device_address = device_address
+        # one of xknx's connections is open on the server's connection
+        self.connected = False
+        self.server_connection = ServerConnection.NEW
         self._receive_sequence = 0
+
+    def open(self) -> None:
+        """Start one of xknx's connections on the server's connection."""
+        self.connected = True
+        self.server_connection = ServerConnection.USED
+        self._receive_sequence = 0
+
+    def disconnect_indication(self, own_address: IndividualAddress) -> bytes | None:
+        """
+        End xknx's connection because the server's connection ended.
+
+        Return the T_Disconnect from the device to pass on; None when no connection is
+        open.
+        """
+        if not self.connected:
+            return None
+        self.connected = False
+        source = self.device_address or IndividualAddress(0)
+        return self._indication(
+            bytes((_T_DISCONNECT,)), source.to_knx(), own_address.to_knx()
+        )
+
+    @staticmethod
+    def connection_request(raw_cemi: bytes) -> bool | None:
+        """Return True for the L_Data.req of a T_Connect, False for a T_Disconnect, else None."""
+        if len(raw_cemi) < 2:
+            return None
+        offset = 2 + raw_cemi[1]
+        tpci = raw_cemi[offset + 7 : offset + 8]
+        if tpci == bytes((_T_CONNECT,)):
+            return True
+        if tpci == bytes((_T_DISCONNECT,)):
+            return False
+        return None
 
     def outgoing(self, raw_cemi: bytes) -> tuple[bytes | None, list[bytes]]:
         """
@@ -107,14 +171,12 @@ class TransportLayerMapping:
         length = raw_cemi[offset + 6]
         tpdu = raw_cemi[offset + 7 : offset + 8 + length]
         tpci = tpdu[0]
-        if tpci == _T_CONNECT:
-            if self.device_address is None:
-                self.device_address = destination
-            self._receive_sequence = 0
+        if tpci == _T_CONNECT and self.device_address is None:
+            self.device_address = destination
         self._check_destination(destination)
         confirmation = self._confirmation(raw_cemi, offset)
         if tpci & _CONTROL:
-            # T_Connect, T_Disconnect, T_ACK, T_NAK: handled by the cEMI server itself
+            # T_Connect, T_Disconnect (PID_COMM_MODE, see `USBTunnel`), T_ACK, T_NAK
             return None, [confirmation]
         if tpci & _NUMBERED:
             ack = self._indication(
@@ -128,7 +190,8 @@ class TransportLayerMapping:
         """
         Map a cEMI Transport Layer indication to an L_Data.ind from the device.
 
-        None for any other message.
+        None for any other message, and for a T_Data_Connected while none of xknx's
+        connections is open.
         """
         if not raw or raw[0] not in (T_DATA_CONNECTED_IND, T_DATA_INDIVIDUAL_IND):
             return None
@@ -140,6 +203,8 @@ class TransportLayerMapping:
         if len(apdu) != length + 1:
             return None
         if raw[0] == T_DATA_CONNECTED_IND:
+            if not self.connected:
+                return None
             tpci = _NUMBERED | self._receive_sequence << 2
             self._receive_sequence = self._receive_sequence + 1 & 0x0F
         else:

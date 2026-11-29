@@ -1,6 +1,8 @@
 """Tests for the cEMI Transport Layer of KNX USB interfaces."""
 
 import asyncio
+import logging
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -8,14 +10,16 @@ import pytest
 from xknx import XKNX
 from xknx.cemi import CEMIErrorCode, CEMIFrame, CEMILData, CEMIMessageCode
 from xknx.core import XknxConnectionState
-from xknx.exceptions import CommunicationError
+from xknx.exceptions import CommunicationError, ManagementConnectionRefused
 from xknx.io import ConnectionConfig, ConnectionType, USBConfig
 from xknx.io.usb import (
     USBTunnel,
     tunnel as usb_tunnel,
 )
 from xknx.io.usb.const import EMIID, DeviceFeature
+from xknx.io.usb.frame import USBTransferFrame
 from xknx.io.usb.transport_layer import TransportLayerMapping
+from xknx.secure.keyring import sync_load_keyring
 from xknx.telegram import GroupAddress, IndividualAddress, Telegram, tpci
 from xknx.telegram.apci import (
     DeviceDescriptorRead,
@@ -24,11 +28,14 @@ from xknx.telegram.apci import (
     PropertyValueRead,
 )
 
-from .conftest import FakeHIDModule, make_emi_interface
+from .conftest import FakeHIDModule, FakeInterface, make_emi_interface, until
 
 _DEVICE = IndividualAddress("1.0.2")
 _TOOL = IndividualAddress("1.0.2")
 _OTHER = IndividualAddress("1.0.7")
+USB_KEYRING = (
+    Path(__file__).parents[2] / "secure_tests" / "resources" / "DataSecure_usb.knxkeys"
+)
 # A_DeviceDescriptor_Response of mask version 07B0h
 _DESCRIPTOR_RESPONSE = bytes.fromhex("034007b0")
 
@@ -46,13 +53,6 @@ def _received(raw_cemi: bytes) -> Telegram:
     frame = CEMIFrame.from_knx(raw_cemi)
     assert isinstance(frame.data, CEMILData)
     return frame.data.telegram()
-
-
-async def _until(condition: object, timeout: float = 2.0) -> None:
-    """Wait for something done by the reader thread."""
-    async with asyncio.timeout(timeout):
-        while not condition():  # type: ignore[operator]  # noqa: ASYNC110
-            await asyncio.sleep(0.01)
 
 
 @pytest.fixture(autouse=True)
@@ -141,6 +141,7 @@ class TestTransportLayerMapping:
             _request(Telegram(destination_address=_OTHER, tpci=tpci.TConnect()))
         )
         assert mapping.device_address == _OTHER
+        mapping.open()
         indication = mapping.incoming(
             bytes.fromhex("8900 000000000000 03") + _DESCRIPTOR_RESPONSE, _TOOL
         )
@@ -150,6 +151,7 @@ class TestTransportLayerMapping:
     def test_incoming(self) -> None:
         """Test indications get the sequence numbers xknx's transport layer expects."""
         mapping = TransportLayerMapping(_DEVICE)
+        mapping.open()
         connected = bytes.fromhex("8900 000000000000 03") + _DESCRIPTOR_RESPONSE
         numbers = []
         for _ in range(17):
@@ -163,9 +165,7 @@ class TestTransportLayerMapping:
             assert telegram.destination_address == _TOOL
         assert numbers == [*range(16), 0]
         # a new connection starts again at 0
-        mapping.outgoing(
-            _request(Telegram(destination_address=_DEVICE, tpci=tpci.TConnect()))
-        )
+        mapping.open()
         indication = mapping.incoming(connected, _TOOL)
         assert indication is not None
         assert _received(indication).tpci == tpci.TDataConnected(sequence_number=0)
@@ -178,6 +178,7 @@ class TestTransportLayerMapping:
     def test_long_apdu_is_an_extended_frame(self) -> None:
         """Test an APDU longer than a standard frame takes is passed on in an extended frame."""
         mapping = TransportLayerMapping(_DEVICE)
+        mapping.open()
         apdu = bytes.fromhex("03d6") + bytes(30)
         indication = mapping.incoming(
             bytes.fromhex("8900 000000000000") + bytes((len(apdu) - 1,)) + apdu, _TOOL
@@ -195,6 +196,51 @@ class TestTransportLayerMapping:
         assert (
             mapping.incoming(bytes.fromhex("8900 000000000000 05 0340"), _TOOL) is None
         )
+
+    def test_connected_data_without_connection(self) -> None:
+        """Test a T_Data_Connected is dropped while none of xknx's connections is open."""
+        mapping = TransportLayerMapping(_DEVICE)
+        connected = bytes.fromhex("8900 000000000000 03") + _DESCRIPTOR_RESPONSE
+        assert mapping.incoming(connected, _TOOL) is None
+        individual = bytes.fromhex("9400 000000000000 03") + _DESCRIPTOR_RESPONSE
+        assert mapping.incoming(individual, _TOOL) is not None
+        mapping.open()
+        assert mapping.incoming(connected, _TOOL) is not None
+        mapping.connected = False
+        assert mapping.incoming(connected, _TOOL) is None
+
+    def test_disconnect_indication(self) -> None:
+        """Test the T_Disconnect from the device passed on when the server's connection ended."""
+        mapping = TransportLayerMapping(_DEVICE)
+        assert mapping.disconnect_indication(_TOOL) is None
+        mapping.open()
+        indication = mapping.disconnect_indication(_TOOL)
+        assert indication is not None
+        telegram = _received(indication)
+        assert telegram.tpci == tpci.TDisconnect()
+        assert telegram.source_address == _DEVICE
+        assert telegram.destination_address == _TOOL
+        assert not mapping.connected
+        assert mapping.disconnect_indication(_TOOL) is None
+
+    def test_connection_request(self) -> None:
+        """Test T_Connect and T_Disconnect requests are told apart from other ones."""
+        assert TransportLayerMapping.connection_request(
+            _request(Telegram(destination_address=_DEVICE, tpci=tpci.TConnect()))
+        )
+        assert (
+            TransportLayerMapping.connection_request(
+                _request(Telegram(destination_address=_DEVICE, tpci=tpci.TDisconnect()))
+            )
+            is False
+        )
+        assert (
+            TransportLayerMapping.connection_request(
+                _request(Telegram(destination_address=_DEVICE, tpci=tpci.TAck(1)))
+            )
+            is None
+        )
+        assert TransportLayerMapping.connection_request(b"\x11") is None
 
 
 class TestUSBTransportLayer:
@@ -323,9 +369,9 @@ class TestUSBTransportLayer:
         self.cemi_received.reset_mock()
         fake_hid.interface.send_cemi(bytes.fromhex("2900bce01005010201 00 0080"))
         fake_hid.interface.send_cemi(
-            bytes.fromhex("8900 000000000000 03") + _DESCRIPTOR_RESPONSE
+            bytes.fromhex("9400 000000000000 03") + _DESCRIPTOR_RESPONSE
         )
-        await _until(lambda: self.cemi_received.call_count == 1)
+        await until(lambda: self.cemi_received.call_count == 1)
         (raw_cemi,) = self.cemi_received.call_args.args
         assert _received(raw_cemi).payload == DeviceDescriptorResponse(0, 0x07B0)
         await tunnel.disconnect()
@@ -358,7 +404,7 @@ class TestUSBTransportLayer:
         mode_read = bytes.fromhex("fc000801341001")
         interface.answers = False
         start = interface.written_cemi().count(mode_read)
-        await _until(lambda: interface.written_cemi().count(mode_read) >= start + 2)
+        await until(lambda: interface.written_cemi().count(mode_read) >= start + 2)
         interface.answers = True
         await tunnel.disconnect()
 
@@ -393,8 +439,232 @@ class TestUSBTransportLayer:
         await tunnel.connect()
         mode_reads = bytes.fromhex("fc000801341001")
         start = interface.written_cemi().count(mode_reads)
-        await _until(lambda: interface.written_cemi().count(mode_reads) >= start + 2)
+        await until(lambda: interface.written_cemi().count(mode_reads) >= start + 2)
         # the interface ended the connection on its own: it is set up again
         interface.properties[(8, 52)] = b"\x00"
-        await _until(lambda: interface.properties[(8, 52)] == b"\x06")
+        await until(lambda: interface.properties[(8, 52)] == b"\x06")
+        await tunnel.disconnect()
+
+    @staticmethod
+    def mode_writes(interface: FakeInterface) -> list[str]:
+        """Return the values written to PID_COMM_MODE, in hex."""
+        return [
+            cemi[7:].hex()
+            for cemi in interface.written_cemi()
+            if cemi[:5] == bytes.fromhex("f600080134")
+        ]
+
+    async def send(self, tunnel: USBTunnel, control: tpci.TPCI) -> None:
+        """Send a telegram with `control` to the device."""
+        await tunnel.send_cemi(
+            CEMIFrame.from_knx(
+                _request(Telegram(destination_address=_DEVICE, tpci=control))
+            )
+        )
+
+    def management_xknx(self, interface: FakeInterface) -> XKNX:
+        """Return an XKNX in the cEMI Transport Layer whose device answers A_DeviceDescriptor_Read."""
+
+        def own_device(code: int, apdu: bytes) -> tuple[int, bytes] | None:
+            if code == 0x41 and apdu[:2] == b"\x03\x00":
+                return 0x89, _DESCRIPTOR_RESPONSE
+            return None
+
+        interface.own_device = own_device
+        return XKNX(
+            connection_config=ConnectionConfig(
+                connection_type=ConnectionType.USB,
+                usb_config=USBConfig(transport_layer=True),
+                auto_reconnect=False,
+            )
+        )
+
+    async def test_reset_during_management_connection(
+        self, fake_hid: FakeHIDModule
+    ) -> None:
+        """Test a reset of the interface ends an open management connection."""
+        interface = fake_hid.interface
+        xknx = self.management_xknx(interface)
+        await xknx.start()
+        try:
+            with pytest.raises(ManagementConnectionRefused):
+                async with xknx.management.connection(_DEVICE) as connection:
+                    await connection.request(DeviceDescriptorRead(0))
+                    interface.reset()
+                    await until(lambda: not connection._connected)
+                    with pytest.raises(ManagementConnectionRefused):
+                        await connection.request(DeviceDescriptorRead(0))
+            await until(
+                lambda: xknx.connection_manager.state is XknxConnectionState.CONNECTED
+            )
+            # set up again: a new connection works, its sequence numbers from 0
+            async with xknx.management.connection(_DEVICE) as connection:
+                response = await connection.request(DeviceDescriptorRead(0))
+            assert response.payload == DeviceDescriptorResponse(0, 0x07B0)
+        finally:
+            await xknx.stop()
+        assert self.mode_writes(interface) == [
+            "06",  # setup
+            "06",  # setup after the reset
+            "ff",  # second connection ended
+            "ff",  # disconnected
+        ]
+
+    async def test_connections_are_the_device_ones(
+        self, fake_hid: FakeHIDModule
+    ) -> None:
+        """Test each management connection is a connection of its own for the device."""
+        interface = fake_hid.interface
+        xknx = self.management_xknx(interface)
+        await xknx.start()
+        try:
+            async with xknx.management.connection(_DEVICE) as connection:
+                await connection.request(DeviceDescriptorRead(0))
+            assert self.mode_writes(interface) == ["06", "ff"]
+            # a late answer to the connection that was closed
+            interface.send_cemi(
+                bytes.fromhex("8900 000000000000 03") + _DESCRIPTOR_RESPONSE
+            )
+            await asyncio.sleep(0.05)
+            async with xknx.management.connection(_DEVICE) as connection:
+                assert self.mode_writes(interface) == ["06", "ff", "06"]
+                response = await connection.request(DeviceDescriptorRead(0))
+            # the answer to this request, with sequence number 0
+            assert response.payload == DeviceDescriptorResponse(0, 0x07B0)
+            assert response.tpci == tpci.TDataConnected(sequence_number=0)
+            assert self.mode_writes(interface) == ["06", "ff", "06", "ff"]
+        finally:
+            await xknx.stop()
+
+    async def test_late_answer_not_taken_by_next_connection(
+        self, fake_hid: FakeHIDModule
+    ) -> None:
+        """Test an answer that arrives after T_Disconnect is not passed to the next connection."""
+        tunnel = self.tunnel()
+        await tunnel.connect()
+        await self.send(tunnel, tpci.TConnect())
+        await self.send(tunnel, tpci.TDisconnect())
+        await asyncio.sleep(0.01)  # its confirmation
+        self.cemi_received.reset_mock()
+        fake_hid.interface.send_cemi(
+            bytes.fromhex("8900 000000000000 03") + _DESCRIPTOR_RESPONSE
+        )
+        await asyncio.sleep(0.05)
+        await self.send(tunnel, tpci.TConnect())
+        await asyncio.sleep(0.05)
+        # only the local confirmation of the T_Connect
+        (call,) = self.cemi_received.call_args_list
+        assert CEMIFrame.from_knx(call.args[0]).code is CEMIMessageCode.L_DATA_CON
+        await tunnel.disconnect()
+
+    async def test_connection_not_ended(self, fake_hid: FakeHIDModule) -> None:
+        """Test a connection that could not be ended is ended by the next T_Connect first."""
+        interface = fake_hid.interface
+        tunnel = self.tunnel()
+        await tunnel.connect()
+        await self.send(tunnel, tpci.TConnect())
+        interface.refused_writes[(8, 52)] = 0x00
+        await self.send(tunnel, tpci.TDisconnect())
+        del interface.refused_writes[(8, 52)]
+        await self.send(tunnel, tpci.TConnect())
+        assert self.mode_writes(interface) == ["06", "ff", "ff", "06"]
+        await tunnel.disconnect()
+
+    async def test_connection_refused(self, fake_hid: FakeHIDModule) -> None:
+        """Test a T_Connect fails when the device has another connection meanwhile."""
+        interface = fake_hid.interface
+        tunnel = self.tunnel()
+        await tunnel.connect()
+        await self.send(tunnel, tpci.TConnect())
+        await self.send(tunnel, tpci.TDisconnect())
+        interface.transport_layer_refusal = (
+            CEMIErrorCode.CEMI_ERROR_TEMPORARILY_READ_ONLY
+        )
+        with pytest.raises(CommunicationError, match="already has another"):
+            await self.send(tunnel, tpci.TConnect())
+        await tunnel.disconnect()
+
+    async def test_no_keep_alive_while_ended(
+        self, fake_hid: FakeHIDModule, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Test a connection xknx ended is not kept alive or set up again."""
+        monkeypatch.setattr(usb_tunnel, "KEEP_ALIVE_INTERVAL", 0.02)
+        interface = fake_hid.interface
+        tunnel = self.tunnel()
+        await tunnel.connect()
+        await self.send(tunnel, tpci.TConnect())
+        await self.send(tunnel, tpci.TDisconnect())
+        mode_read = bytes.fromhex("fc000801341001")
+        reads = interface.written_cemi().count(mode_read)
+        await asyncio.sleep(0.15)
+        assert interface.written_cemi().count(mode_read) == reads
+        assert interface.properties[(8, 52)] == b"\xff"
+        await tunnel.disconnect()
+
+    async def test_failed_keep_alive_makes_a_new_connection(
+        self, fake_hid: FakeHIDModule, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Test a failed keep-alive ends xknx's connection and makes a new one."""
+        monkeypatch.setattr(usb_tunnel, "KEEP_ALIVE_INTERVAL", 0.05)
+        monkeypatch.setattr(usb_tunnel, "KEEP_ALIVE_RETRY_WAIT", 0.01)
+        monkeypatch.setattr(usb_tunnel, "LOCAL_MANAGEMENT_TIMEOUT", 0.05)
+        interface = fake_hid.interface
+        tunnel = self.tunnel()
+        await tunnel.connect()
+        await self.send(tunnel, tpci.TConnect())
+        handle = interface._handle
+        unanswered = [True]
+
+        def drop_one_mode_read(frame: USBTransferFrame) -> None:
+            if frame.body == bytes.fromhex("fc000801341001") and unanswered:
+                unanswered.pop()
+                return
+            handle(frame)
+
+        interface._handle = drop_one_mode_read  # type: ignore[method-assign]
+        await asyncio.sleep(0.01)  # the T_Connect's confirmation
+        self.cemi_received.reset_mock()
+        await until(lambda: self.mode_writes(interface)[-2:] == ["ff", "06"])
+        (call,) = self.cemi_received.call_args_list
+        assert _received(call.args[0]).tpci == tpci.TDisconnect()
+        # the next T_Connect uses the new connection
+        await self.send(tunnel, tpci.TConnect())
+        assert self.mode_writes(interface) == ["06", "ff", "06"]
+        await tunnel.disconnect()
+
+    async def test_keep_alive_error_is_logged(
+        self,
+        fake_hid: FakeHIDModule,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Test an unexpected error that ends the keep-alive is logged."""
+
+        async def broken(_: USBTunnel) -> None:
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(USBTunnel, "_keep_alive", broken)
+        tunnel = self.tunnel()
+        with caplog.at_level(logging.ERROR, logger="xknx.log"):
+            await tunnel.connect()
+            await until(lambda: "alive failed: RuntimeError('boom')" in caplog.text)
+        await tunnel.disconnect()
+
+    async def test_device_object_address(
+        self, fake_hid: FakeHIDModule, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Test the device's address is the Device Object's, not checked against the keyring."""
+        interface = fake_hid.interface
+        interface.features[DeviceFeature.DEVICE_DESCRIPTOR_TYPE_0] = b"\x23\x11"
+        interface.properties[(8, 57)] = b"\x11"
+        interface.properties[(8, 58)] = b"\x07"
+        keyring = sync_load_keyring(USB_KEYRING, "test")
+        self.xknx.cemi_handler.data_secure_init(keyring)
+        tunnel = self.tunnel(keyring=keyring)
+        with caplog.at_level(logging.WARNING, logger="xknx.log"):
+            await tunnel.connect()
+        assert self.xknx.current_address == IndividualAddress("1.0.2")
+        assert "no interface of the keyring" not in caplog.text
+        # the device is reached at that address
+        await self.send(tunnel, tpci.TConnect())
         await tunnel.disconnect()
