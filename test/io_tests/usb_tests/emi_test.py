@@ -530,14 +530,26 @@ class TestWriteIndividualAddress:
         interface._handle_emi = ignore_address_write  # type: ignore[method-assign]
         with pytest.raises(CommunicationError, match="it reads back as 1105"):
             await tunnel.connect()
+        assert _tunnelled(interface)[3:] == [
+            "4c020117",  # read
+            "460201171109",  # written, ignored
+            "4c020117",  # read back
+            "460100601e",  # back to the system status before
+        ]
+        assert interface.memory[0x0060] == b"\x1e"
         assert fake_hid.closed == 1
 
     @pytest.mark.parametrize(
-        ("emi_id", "mask_version", "message"),
+        ("emi_id", "mask_version", "message", "frames"),
         [
-            (EMIID.EMI2, 0x0020, "EMI2 interface with mask version 0020h"),
-            (EMIID.EMI1, 0x0701, "EMI1 interface with mask version 0701h"),
-            (EMIID.EMI1, None, "EMI1 interface with mask version unknown"),
+            (EMIID.EMI2, 0x0020, "EMI2 interface with mask version 0020h", ["a7"]),
+            (EMIID.EMI1, 0x0701, "EMI1 interface with mask version 0701h", []),
+            (
+                EMIID.EMI1,
+                None,
+                "EMI1 interface with mask version unknown",
+                ["4c02004e"],  # the mask version in the memory
+            ),
         ],
     )
     async def test_no_procedure(
@@ -546,14 +558,53 @@ class TestWriteIndividualAddress:
         emi_id: EMIID,
         mask_version: int | None,
         message: str,
+        frames: list[str],
     ) -> None:
-        """Test an interface without a specified procedure fails the connect."""
+        """Test an interface without a specified procedure fails the connect before it is switched."""
         interface = fake_hid.interface
         make_emi_interface(interface, emi_id, mask_version)
         tunnel = _tunnel(Mock(), individual_address=IndividualAddress("1.1.9"))
         with pytest.raises(CommunicationError, match=f"no procedure .* {message}"):
             await tunnel.connect()
+        # nothing was changed in the interface
+        assert _tunnelled(interface) == frames
         assert interface.memory[0x0117] == b"\x11\x05"
+        assert interface.pei_switch == b""
+
+    async def test_emi2_same_address(self, fake_hid: FakeHIDModule) -> None:
+        """Test an EMI2 interface that has the address already is connected."""
+        interface = fake_hid.interface
+        make_emi_interface(interface, EMIID.EMI2, 0x0020)
+        tunnel = _tunnel(Mock(), individual_address=IndividualAddress("1.1.5"))
+        await tunnel.connect()
+        assert _tunnelled(interface)[0] == "a7"  # PEI_Identify before the switch
+        assert interface.pei_switch == emi.pei_switch(EMILayer.DATA_LINK_LAYER)[1:]
+        assert tunnel.xknx.current_address == IndividualAddress("1.1.5")
+        await tunnel.disconnect()
+
+    async def test_emi2_switched_back(self, fake_hid: FakeHIDModule) -> None:
+        """Test an EMI2 interface is switched back when the setup fails after the switch."""
+        interface = fake_hid.interface
+        make_emi_interface(interface, EMIID.EMI2, 0x0020)
+        interface.memory[0x0117] = b"\x11\x09"
+        handle = interface._handle_emi
+
+        def change_address_on_switch(emi_id: EMIID, raw: bytes) -> None:
+            handle(emi_id, raw)
+            if raw[:1] == b"\xa9":
+                interface.memory[0x0117] = b"\x11\x05"
+
+        interface._handle_emi = change_address_on_switch  # type: ignore[method-assign]
+        tunnel = _tunnel(Mock(), individual_address=IndividualAddress("1.1.9"))
+        with pytest.raises(CommunicationError, match="no procedure"):
+            await tunnel.connect()
+        assert _tunnelled(interface) == [
+            "a7",
+            emi.pei_switch(EMILayer.DATA_LINK_LAYER).hex(),
+            "a7",
+            emi.pei_switch(EMILayer.NORMAL).hex(),
+        ]
+        assert fake_hid.closed == 1
 
 
 class TestPreferredEMIType:

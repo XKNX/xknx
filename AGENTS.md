@@ -64,6 +64,7 @@ if they aren't already established elsewhere in the codebase.
 | v01.03.04 | Basic and System Components - Couplers | 09.03 |
 | v01.04.02 | External Message Interface | 03.06.03 |
 | v02.01.01 | Configuration Procedures | 03.05.03 |
+| v01.02.01 | Basic and System Components - BCUs | 09.04.01 |
 | v03 | USB TL for Secure devices | AN203 |
 
 Note that Management Procedures and Application Layer are two different

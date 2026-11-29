@@ -184,6 +184,7 @@ class USBTunnel(Interface):
     """
 
     __slots__ = (
+        "_address_write_failed",
         "_assembler",
         "_bus_connected",
         "_device",
@@ -270,6 +271,8 @@ class USBTunnel(Interface):
         self.individual_address = individual_address
         self.device_info: USBDeviceInfo | None = None
 
+        # setting `individual_address` failed: not tried again until `connect()`
+        self._address_write_failed = False
         self._assembler = ReportAssembler()
         self._bus_connected = False
         self._device: HIDDevice | None = None
@@ -331,7 +334,16 @@ class USBTunnel(Interface):
         return devices[0]
 
     async def connect(self) -> None:
-        """Connect to the KNX USB interface. Raise CommunicationError when not successful."""
+        """
+        Connect to the KNX USB interface. Raise CommunicationError when not successful.
+
+        An individual address that could not be set before is tried again.
+        """
+        self._address_write_failed = False
+        await self._connect()
+
+    async def _connect(self) -> None:
+        """Connect to the KNX USB interface, also when reconnecting."""
         self.xknx.connection_manager.connection_state_changed(
             XknxConnectionState.CONNECTING, self.connection_type
         )
@@ -405,21 +417,26 @@ class USBTunnel(Interface):
 
         if self._emi is EMIID.CEMI:
             await self._set_communication_mode()
-            individual_address = await self._read_cemi_individual_address(mask_version)
+            individual_address = await self._set_individual_address(
+                await self._read_cemi_individual_address(mask_version), mask_version
+            )
             max_apdu_length = await self._read_max_apdu_length()
         else:
             self._warn_emi_data_secure()
-            await self._switch_emi_layer(
-                EMILayer.BUSMONITOR if self.busmonitor else EMILayer.DATA_LINK_LAYER
-            )
-            individual_address = await self._read_emi_individual_address(mask_version)
+            # before anything is changed in the interface
+            await self._check_emi_individual_address_settable(mask_version)
+            try:
+                await self._switch_emi_layer(
+                    EMILayer.BUSMONITOR if self.busmonitor else EMILayer.DATA_LINK_LAYER
+                )
+                individual_address = await self._set_individual_address(
+                    await self._read_emi_individual_address(mask_version),
+                    mask_version,
+                )
+            except BaseException:
+                await self._switch_back()
+                raise
             max_apdu_length = emi.MAX_APDU_LENGTH
-        if (
-            self.individual_address is not None
-            and individual_address != self.individual_address
-        ):
-            await self._write_individual_address(individual_address, mask_version)
-            individual_address = self.individual_address
         self._check_individual_address(individual_address)
         self.xknx.current_address = individual_address or IndividualAddress(0)
 
@@ -635,17 +652,9 @@ class USBTunnel(Interface):
         Components - Couplers 09.03 - §3.5.3.3.3.
         """
         if self._emi is EMIID.EMI2:
-            try:
-                return IndividualAddress(
-                    await self._identify.request(
-                        None,
-                        lambda: self._send_tunnel_frame(bytes((emi.PEI_IDENTIFY_REQ,))),
-                        LOCAL_MANAGEMENT_TIMEOUT,
-                        "KNX USB interface did not answer PEI_Identify",
-                    )
-                )
-            except CommunicationError as ex:
-                logger.debug("%s", ex)
+            individual_address = await self._identify_individual_address()
+            if individual_address is not None:
+                return individual_address
         if mask_version not in BCU_ADDRESS_MASKS:
             logger.warning(
                 "KNX USB interface %s has mask version %s: its individual address "
@@ -665,41 +674,114 @@ class USBTunnel(Interface):
             return None
         return IndividualAddress(int.from_bytes(data[:2], "big"))
 
+    async def _set_individual_address(
+        self, current: IndividualAddress | None, mask_version: int | None
+    ) -> IndividualAddress | None:
+        """
+        Set `individual_address` when the interface has another one; return the interface's address.
+
+        When setting it failed, it is not tried again until `connect()` is called:
+        a reconnect or a setup after a reset goes on with the interface's address.
+        """
+        if self.individual_address is None or current == self.individual_address:
+            return current
+        if self._address_write_failed:
+            logger.warning(
+                "KNX USB interface %s keeps the individual address %s: setting %s "
+                "failed before and is tried again on the next connect",
+                self.device_info,
+                current or "unknown",
+                self.individual_address,
+            )
+            return current
+        self._address_write_failed = True
+        await self._write_individual_address(current, mask_version)
+        self._address_write_failed = False
+        return self.individual_address
+
+    async def _check_emi_individual_address_settable(
+        self, mask_version: int | None
+    ) -> None:
+        """
+        Fail before an EMI1/EMI2 interface is switched when its address would have to be set without a procedure.
+
+        Only EMI1 with the address at 0117h has one (`_write_individual_address()`).
+        An EMI2 interface is asked for its address with PEI_Identify, which it
+        serves in normal mode as well - KNX v01.04.02 - External Message Interface
+        03.06.03 - §3.2.1 - so that one which has the address already is connected.
+        """
+        if (
+            self.individual_address is None
+            or self._address_write_failed
+            or (self._emi is EMIID.EMI1 and mask_version in BCU_ADDRESS_MASKS)
+        ):
+            return
+        current = (
+            await self._identify_individual_address()
+            if self._emi is EMIID.EMI2
+            else None
+        )
+        if current != self.individual_address:
+            self._address_write_failed = True
+            raise CommunicationError(
+                self._address_not_set_text(self._no_procedure_text(mask_version))
+            )
+
+    async def _identify_individual_address(self) -> IndividualAddress | None:
+        """Ask an EMI2 interface for its individual address (PEI_Identify); None when it doesn't answer."""
+        try:
+            return IndividualAddress(
+                await self._identify.request(
+                    None,
+                    lambda: self._send_tunnel_frame(bytes((emi.PEI_IDENTIFY_REQ,))),
+                    LOCAL_MANAGEMENT_TIMEOUT,
+                    "KNX USB interface did not answer PEI_Identify",
+                )
+            )
+        except CommunicationError as ex:
+            logger.debug("%s", ex)
+            return None
+
     async def _write_individual_address(
         self, current: IndividualAddress | None, mask_version: int | None
     ) -> None:
         """
         Set the interface's individual address to `individual_address`. Raise CommunicationError when that fails.
 
-        - cEMI: M_PropWrite of the properties it is read from (`_read_cemi_individual_address()`);
-          a positive M_PropWrite.con of both is the confirmation - KNX v02.01.01 -
-          Configuration Procedures 03.05.03 - §3.13.3.2; KNX v01.04.02 - External
-          Message Interface 03.06.03 - §4.2.2.2. An interface in Security Mode
-          refuses it with "access denied" - KNX v03 - USB TL for Secure devices
-          AN203 - §2.2.1, §2.5.2.
+        A Router's device address 0 and the default individual address FFFFh are
+        refused - KNX v01.10.01 - Resources 03.05.01 - §3.3 Table 2, Table 3.
+
+        - cEMI: M_PropWrite of the properties it is read from (`_read_cemi_individual_address()`),
+          see `_write_cemi_individual_address()` - KNX v02.01.01 - Configuration
+          Procedures 03.05.03 - §3.13.3.2; KNX v01.04.02 - External Message
+          Interface 03.06.03 - §4.2.2.2. An interface in Security Mode refuses it
+          with "access denied" - KNX v03 - USB TL for Secure devices AN203 - §2.2.1,
+          §2.5.2.
         - EMI1 with the address at 0117h: DMP_IndividualAddressWrite_LEmi1 - PC_Set_Value
           isn't confirmed, so the address read back is the confirmation - KNX
-          v02.01.02 - Management Procedures 03.05.02 - §3.10.2.
+          v02.01.02 - Management Procedures 03.05.02 - §3.10.2. The system software
+          of a BCU 1 updates the EEPROM checksum on the write - KNX v01.02.01 -
+          Basic and System Components - BCUs 09.04.01 - §3.1.10.3.7. Not tested
+          with an interface.
         - Anything else: no procedure is specified.
         """
         assert self.individual_address is not None
         new = self.individual_address
         try:
+            if not new.is_device:
+                raise CommunicationError(
+                    "device address 0 is the one of a Router (coupler)"
+                )
+            if new.raw == 0xFFFF:
+                raise CommunicationError("15.15.255 is the default individual address")
             if self._emi is EMIID.CEMI:
                 await self._write_cemi_individual_address(new, mask_version)
             elif self._emi is EMIID.EMI1 and mask_version in BCU_ADDRESS_MASKS:
                 await self._write_emi1_individual_address(new)
             else:
-                raise CommunicationError(
-                    "no procedure is specified for an "
-                    f"{_EMI_NAMES[self._emi]} interface with mask version "
-                    + ("unknown" if mask_version is None else f"{mask_version:04X}h")
-                )
+                raise CommunicationError(self._no_procedure_text(mask_version))
         except CommunicationError as ex:
-            raise CommunicationError(
-                f"Could not set the individual address of KNX USB interface "
-                f"{self.device_info} to {new}: {ex}"
-            ) from ex
+            raise CommunicationError(self._address_not_set_text(str(ex))) from ex
         logger.info(
             "Changed the individual address of KNX USB interface %s from %s to %s",
             self.device_info,
@@ -707,11 +789,38 @@ class USBTunnel(Interface):
             new,
         )
 
+    def _address_not_set_text(self, reason: str) -> str:
+        """Return the message of an individual address that could not be set."""
+        return (
+            f"Could not set the individual address of KNX USB interface "
+            f"{self.device_info} to {self.individual_address}: {reason}"
+        )
+
+    def _no_procedure_text(self, mask_version: int | None) -> str:
+        """Return why the individual address of this interface can't be set."""
+        return (
+            f"no procedure is specified for an {_EMI_NAMES[self._emi]} interface "
+            "with mask version "
+            + ("unknown" if mask_version is None else f"{mask_version:04X}h")
+        )
+
     async def _write_cemi_individual_address(
         self, new: IndividualAddress, mask_version: int | None
     ) -> None:
-        """Write the individual address of a cEMI interface (M_PropWrite)."""
+        """
+        Write the individual address of a cEMI interface (M_PropWrite) and read it back.
+
+        The properties are read first, and only an octet that differs is written
+        (both when they can't be read). When the device address isn't written after the subnetwork
+        address was, the subnetwork address before is written back, as far as the
+        interface takes it, and the error names the address the interface has then.
+        A positive M_PropWrite.con only confirms the value with the full error
+        handling - KNX v01.04.02 - External Message Interface 03.06.03 - §4.1.7.3.5 -
+        so both properties are read back; when they couldn't be read before either,
+        the confirmations are taken.
+        """
         if mask_version in CEMI_SERVER_ADDRESS_MASKS:
+            await self._check_end_device_address(new)
             object_type = ResourceObjectType.OBJECT_CEMI_SERVER
             subnet_property: ResourcePropertyId = (
                 ResourceCEMIServerPropertyId.PID_CEMI_SERVER_SNA
@@ -723,9 +832,92 @@ class USBTunnel(Interface):
             object_type = ResourceObjectType.OBJECT_DEVICE
             subnet_property = ResourceDevicePropertyId.PID_SUBNET_ADDR
             device_property = ResourceDevicePropertyId.PID_DEVICE_ADDR
+        try:
+            current: IndividualAddress | None = await self._read_address_properties(
+                object_type, subnet_property, device_property
+            )
+        except CommunicationError:
+            current = None
         subnet, device = new.to_knx()
-        await self._property_write(object_type, subnet_property, bytes((subnet,)))
-        await self._property_write(object_type, device_property, bytes((device,)))
+        old = None if current is None else current.to_knx()
+        subnet_written = old is None or old[0] != subnet
+        if subnet_written:
+            await self._property_write(object_type, subnet_property, bytes((subnet,)))
+        if old is None or old[1] != device:
+            try:
+                await self._property_write(
+                    object_type, device_property, bytes((device,))
+                )
+            except CommunicationError as ex:
+                if not subnet_written:
+                    raise
+                now = await self._write_subnet_address_back(
+                    object_type, subnet_property, subnet, old
+                )
+                raise CommunicationError(f"{ex} - {now}") from ex
+        try:
+            written = await self._read_address_properties(
+                object_type, subnet_property, device_property
+            )
+        except CommunicationError as ex:
+            if current is None:
+                return
+            raise CommunicationError(f"it can't be read back: {ex}") from ex
+        if written != new:
+            raise CommunicationError(f"it reads back as {written}")
+
+    async def _write_subnet_address_back(
+        self,
+        object_type: ResourceObjectType,
+        subnet_property: ResourcePropertyId,
+        subnet: int,
+        old: bytes | None,
+    ) -> str:
+        """Write the subnetwork address before back; return which address the interface has now."""
+        if old is None:
+            return (
+                f"the interface has the subnetwork address {subnet >> 4}.{subnet & 0x0F} "
+                "now, its device address is unknown"
+            )
+        try:
+            await self._property_write(object_type, subnet_property, bytes((old[0],)))
+        except CommunicationError as ex:
+            logger.debug("Could not write the subnetwork address back: %s", ex)
+            now = IndividualAddress((subnet << 8) | old[1])
+            return (
+                "the subnetwork address could not be written back, the interface "
+                f"has the individual address {now} now"
+            )
+        now = IndividualAddress((old[0] << 8) | old[1])
+        return (
+            "the subnetwork address was written back, the interface has the "
+            f"individual address {now} again"
+        )
+
+    async def _check_end_device_address(self, new: IndividualAddress) -> None:
+        """
+        Refuse to give the cEMI Server the individual address of the end device part.
+
+        Where mask 2311h is combined with another profile, the cEMI Server must never
+        get the address of the end device part, and the interface doesn't refuse it -
+        KNX v02.01.01 - Configuration Procedures 03.05.03 - §3.13.3.7.2. The same
+        is checked for mask 0310h. A stand-alone interface may not answer for the
+        Device Object: then there is nothing to compare with.
+        """
+        try:
+            end_device = await self._read_address_properties(
+                ResourceObjectType.OBJECT_DEVICE,
+                ResourceDevicePropertyId.PID_SUBNET_ADDR,
+                ResourceDevicePropertyId.PID_DEVICE_ADDR,
+            )
+        except CommunicationError as ex:
+            logger.debug("Could not read the Device Object's address: %s", ex)
+            return
+        if end_device == new:
+            raise CommunicationError(
+                f"{new} is the individual address of the end device part of the "
+                "interface (Device Object)"
+            )
 
     async def _write_emi1_individual_address(self, new: IndividualAddress) -> None:
         """Write the individual address of an EMI1 interface and read it back."""
@@ -820,7 +1012,7 @@ class USBTunnel(Interface):
                 logger.debug(
                     "Reconnecting to KNX USB interface... (attempt %s)", attempt
                 )
-                await self.connect()
+                await self._connect()
             except CommunicationError:
                 attempt += 1
             except Exception:  # pylint: disable=broad-except
@@ -911,12 +1103,18 @@ class USBTunnel(Interface):
         for task in (self._reconnect_task, self._setup_task):
             if task is not None:
                 task.cancel()
-        if was_established and self._emi is not EMIID.CEMI and self._device is not None:
-            try:
-                await self._send_tunnel_frame(self._normal_mode_request())
-            except CommunicationError as ex:
-                logger.debug("Could not switch KNX USB interface back: %s", ex)
+        if was_established and self._emi is not EMIID.CEMI:
+            await self._switch_back()
         await self._close_device()
+
+    async def _switch_back(self) -> None:
+        """Switch an EMI1/EMI2 interface back to its normal mode, as far as it answers."""
+        if self._device is None:
+            return
+        try:
+            await self._send_tunnel_frame(self._normal_mode_request())
+        except CommunicationError as ex:
+            logger.debug("Could not switch KNX USB interface back: %s", ex)
 
     def _normal_mode_request(self) -> bytes:
         """
