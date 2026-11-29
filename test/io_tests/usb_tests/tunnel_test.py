@@ -1116,7 +1116,7 @@ class TestKNXIPInterfaceUSB:
                 usb_config=USBConfig(
                     vendor_id=0x16DE,
                     serial_number="00C501053FB2",
-                    rf_domain_address=bytes(6),
+                    rf_domain_address=bytes.fromhex("00fa12345678"),
                 ),
                 auto_reconnect_wait=7,
             ),
@@ -1129,7 +1129,7 @@ class TestKNXIPInterfaceUSB:
         assert tunnel.vendor_id == 0x16DE
         assert tunnel.serial_number == "00C501053FB2"
         assert tunnel.auto_reconnect_wait == 7
-        assert tunnel.rf_domain_address == bytes(6)
+        assert tunnel.rf_domain_address == bytes.fromhex("00fa12345678")
         assert tunnel.keyring is None
         assert interface.usb_interface_info() is None
         assert await interface.gateway_info() is None
@@ -1143,6 +1143,16 @@ class TestKNXIPInterfaceUSB:
         assert ConnectionConfig().usb_config == USBConfig()
 
     def test_usb_config_rf_domain_address(self) -> None:
-        """Test an RF Domain Address has 6 octets."""
+        """Test an RF Domain Address has 6 octets and is not the void one."""
         with pytest.raises(ValueError, match="6 octets"):
             USBConfig(rf_domain_address=bytes(5))
+        with pytest.raises(ValueError, match="void"):
+            USBConfig(rf_domain_address=bytes(6))
+
+    async def test_rf_setters_without_a_usb_interface(self) -> None:
+        """Test the RF settings need a connected KNX USB interface."""
+        interface = XKNX().knxip_interface
+        with pytest.raises(CommunicationError, match="No KNX USB interface"):
+            await interface.set_usb_rf_domain_address(bytes.fromhex("00fa12345678"))
+        with pytest.raises(CommunicationError, match="No KNX USB interface"):
+            await interface.set_usb_rf_multi_type(True)

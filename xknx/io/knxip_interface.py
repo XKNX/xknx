@@ -521,6 +521,30 @@ class KNXIPInterface:
             return self._interface.info
         return None
 
+    def _usb_tunnel(self) -> USBTunnel:
+        """Return the connected KNX USB interface; raise CommunicationError without one."""
+        if not isinstance(self._interface, USBTunnel):
+            raise CommunicationError("No KNX USB interface connected")
+        return self._interface
+
+    async def set_usb_rf_domain_address(self, rf_domain_address: bytes) -> None:
+        """
+        Set the Domain Address of a connected KNX USB RF interface (see `USBTunnel.set_rf_domain_address()`).
+
+        Raise CommunicationError when no KNX USB RF interface is connected or it
+        refuses the address.
+        """
+        await self._usb_tunnel().set_rf_domain_address(rf_domain_address)
+
+    async def set_usb_rf_multi_type(self, rf_multi: bool) -> None:
+        """
+        Set whether a connected KNX USB RF interface operates as a KNX RF Multi device (see `USBTunnel.set_rf_multi_type()`).
+
+        Raise CommunicationError when no KNX USB RF interface is connected, it
+        refuses the value or keeps another one.
+        """
+        await self._usb_tunnel().set_rf_multi_type(rf_multi)
+
 
 async def _cancel_other_tasks() -> None:
     """Cancel all tasks of the running loop except the current one."""
@@ -644,3 +668,15 @@ class KNXIPInterfaceThreaded(KNXIPInterface):
                 self._interface.request_description()
             )
         return None
+
+    async def set_usb_rf_domain_address(self, rf_domain_address: bytes) -> None:
+        """Set the Domain Address of a connected KNX USB RF interface, on the connection thread."""
+        await self._await_from_connection_thread(
+            self._usb_tunnel().set_rf_domain_address(rf_domain_address)
+        )
+
+    async def set_usb_rf_multi_type(self, rf_multi: bool) -> None:
+        """Set the RF Multi type of a connected KNX USB RF interface, on the connection thread."""
+        await self._await_from_connection_thread(
+            self._usb_tunnel().set_rf_multi_type(rf_multi)
+        )

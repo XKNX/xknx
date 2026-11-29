@@ -406,7 +406,7 @@ class ResourceEModeDevicePropertyId(ResourcePropertyId):
 class ResourceRFMediumPropertyId(ResourcePropertyId):
     """Extended class for RF Medium Object (Object Type 19) Property Ids."""
 
-    PID_RF_MULTI_TYPE = 51  # PDT_BITSET8
+    PID_RF_MULTI_TYPE = 51  # PDT_GENERIC_01
     PID_RF_MULTI_PHYSICAL_FEATURES = 52  # PDT_BITSET8
     PID_RF_MULTI_CALL_CHANNEL = 53  # PDT_GENERIC_01
     PID_RF_MULTI_OBJECT_LINK = 54  # PDT_FUNCTION
