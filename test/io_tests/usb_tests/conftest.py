@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import asyncio
+from collections.abc import Callable, Iterator
 import queue
 import sys
 import threading
@@ -311,6 +312,13 @@ def make_emi_interface(
         interface.features[DeviceFeature.DEVICE_DESCRIPTOR_TYPE_0] = (
             mask_version.to_bytes(2, "big")
         )
+
+
+async def until(condition: Callable[[], bool], timeout: float = 2.0) -> None:
+    """Wait for something done by the reader thread - it can't set an asyncio.Event."""
+    async with asyncio.timeout(timeout):
+        while not condition():  # noqa: ASYNC110
+            await asyncio.sleep(0.01)
 
 
 @pytest.fixture
