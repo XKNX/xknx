@@ -1,7 +1,6 @@
 """Tests for KNX RF through KNX USB RF interfaces."""
 
 import asyncio
-from collections.abc import Callable
 import logging
 from typing import Any
 from unittest.mock import Mock
@@ -21,7 +20,7 @@ from xknx.knxip.knxip_enum import KNXMedium
 from xknx.telegram import GroupAddress, IndividualAddress, Telegram
 from xknx.telegram.apci import GroupValueWrite
 
-from .conftest import FakeHIDModule
+from .conftest import FakeHIDModule, until
 from .tunnel_test import GROUP_WRITE
 
 DOMAIN_ADDRESS = bytes.fromhex("00fa12345678")
@@ -37,13 +36,6 @@ SPEC_RF_GROUP_WRITE_IND = bytes.fromhex(
     "290a 0208 32 00fa12345678 03 3ce011050a0300 0081"
 )
 VOID_RF_INFO = bytes.fromhex("0208 02 000000000000 ff")
-
-
-async def _until(condition: Callable[[], bool], timeout: float = 2.0) -> None:
-    """Wait for something done by the reader thread - it can't set an asyncio.Event."""
-    async with asyncio.timeout(timeout):
-        while not condition():  # noqa: ASYNC110
-            await asyncio.sleep(0.01)
 
 
 class _KeptProperties(dict[tuple[int, int], bytes]):
@@ -233,13 +225,13 @@ class TestRFInterface:
         # the frame of the caller is left as it is
         assert GROUP_WRITE.to_knx() == request
         # the confirmation, with the information, is passed on
-        await _until(lambda: cemi_received.call_count == 1)
+        await until(lambda: cemi_received.call_count == 1)
         confirmation = CEMIFrame.from_knx(cemi_received.call_args.args[0])
         assert confirmation.info.rf_medium_info() == RFMediumInfo()
         assert xknx.current_address == IndividualAddress("1.0.2")
 
         interface.send_cemi(RF_GROUP_WRITE_IND)
-        await _until(lambda: cemi_received.call_count == 2)
+        await until(lambda: cemi_received.call_count == 2)
         assert cemi_received.call_args.args[0] == RF_GROUP_WRITE_IND
         await tunnel.disconnect()
 
@@ -348,7 +340,7 @@ class TestRFFramesAsSpecified:
         await xknx.connection_manager.register_loop()
         await xknx.knxip_interface.start()
         try:
-            await _until(
+            await until(
                 lambda: xknx.connection_manager.state is XknxConnectionState.CONNECTED
             )
             # from now on the L_Data.con is sent here, in the specified form
@@ -356,7 +348,7 @@ class TestRFFramesAsSpecified:
             sent_before = len(interface.written_cemi())
 
             async def confirm() -> None:
-                await _until(lambda: len(interface.written_cemi()) > sent_before)
+                await until(lambda: len(interface.written_cemi()) > sent_before)
                 request = interface.written_cemi()[-1]
                 assert request[0] == 0x11
                 interface.send_cemi(
@@ -379,7 +371,7 @@ class TestRFFramesAsSpecified:
             assert xknx.connection_manager.cemi_count_incoming_error == 0
 
             interface.send_cemi(SPEC_RF_GROUP_WRITE_IND)
-            await _until(lambda: xknx.telegrams.qsize() == 1)
+            await until(lambda: xknx.telegrams.qsize() == 1)
             telegram = xknx.telegrams.get_nowait()
             assert telegram.source_address == IndividualAddress("1.1.5")
             assert telegram.destination_address == GroupAddress("1/2/3")
@@ -659,7 +651,7 @@ class TestKNXIPInterfaceRF:
         await xknx.connection_manager.register_loop()
         await xknx.knxip_interface.start()
         try:
-            await _until(
+            await until(
                 lambda: xknx.connection_manager.state is XknxConnectionState.CONNECTED
             )
             info = xknx.knxip_interface.usb_interface_info()
