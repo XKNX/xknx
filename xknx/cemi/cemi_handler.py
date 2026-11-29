@@ -43,6 +43,7 @@ class CEMIHandler:
     """Class for handling CEMI frames from/to the TelegramQueue."""
 
     __slots__ = (
+        "_cemi_consumers",
         "_cemi_received_cbs",
         "_l_data_confirmation_event",
         "_raw_confirmation",
@@ -63,28 +64,47 @@ class CEMIHandler:
         self._send_lock = asyncio.Lock()
         # the L_Data.con awaited by `send_cemi_frame()`
         self._raw_confirmation: asyncio.Future[bytes] | None = None
-        self._cemi_received_cbs: list[Callable[[bytes], bool | None]] = []
+        self._cemi_received_cbs: list[Callable[[bytes], None]] = []
+        self._cemi_consumers: list[Callable[[bytes], bool]] = []
 
     def register_cemi_received_cb(
-        self, cemi_received_cb: Callable[[bytes], bool | None]
+        self, cemi_received_cb: Callable[[bytes], None]
     ) -> Callable[[], None]:
         """
-        Register a callback for the raw cEMI frames received from the interface.
+        Register a callback observing the raw cEMI frames received from the interface.
 
         It is called with every frame before the frame is handled - also with frames
         xknx can't parse - except the L_Data.con answering a `send_cemi_frame()`,
-        which that call returns instead. A callback returning True takes the frame:
-        it is not handled further. Returns the unregister function.
+        which that call returns instead. The callback can't change or stop the
+        handling of the frame. Returns the unregister function.
         """
         self._cemi_received_cbs.append(cemi_received_cb)
         return partial(self.unregister_cemi_received_cb, cemi_received_cb)
 
     def unregister_cemi_received_cb(
-        self, cemi_received_cb: Callable[[bytes], bool | None]
+        self, cemi_received_cb: Callable[[bytes], None]
     ) -> None:
-        """Unregister a callback for the raw cEMI frames received from the interface."""
+        """Unregister a callback observing the raw cEMI frames received from the interface."""
         if cemi_received_cb in self._cemi_received_cbs:
             self._cemi_received_cbs.remove(cemi_received_cb)
+
+    def _register_cemi_consumer(
+        self, consumer: Callable[[bytes], bool]
+    ) -> Callable[[], None]:
+        """
+        Register a callback that may take a received raw cEMI frame from xknx.
+
+        Called after the observing callbacks; a frame it returns True for is not
+        handled further. For the KNXnet/IP tunnelling server only. Returns the
+        unregister function.
+        """
+        self._cemi_consumers.append(consumer)
+
+        def unregister() -> None:
+            if consumer in self._cemi_consumers:
+                self._cemi_consumers.remove(consumer)
+
+        return unregister
 
     async def send_cemi_frame(self, cemi: CEMIFrame) -> bytes:
         """
@@ -173,12 +193,17 @@ class CEMIHandler:
                 self._raw_confirmation.set_result(raw_cemi)
             logger.debug("Incoming CEMI confirmation: %s", raw_cemi.hex())
             return
-        for cemi_received_cb in self._cemi_received_cbs:
+        for cemi_received_cb in list(self._cemi_received_cbs):
             try:
-                if cemi_received_cb(raw_cemi):
-                    return
+                cemi_received_cb(raw_cemi)
             except Exception:  # pylint: disable=broad-exception-caught
                 logger.exception("Unexpected error in cEMI received callback")
+        for consumer in list(self._cemi_consumers):
+            try:
+                if consumer(raw_cemi):
+                    return
+            except Exception:  # pylint: disable=broad-exception-caught
+                logger.exception("Unexpected error in cEMI consumer")
         try:
             cemi = CEMIFrame.from_knx(raw_cemi)
         except CouldNotParseCEMI as cemi_parse_err:

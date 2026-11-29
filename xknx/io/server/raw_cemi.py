@@ -13,6 +13,7 @@ from typing import Final
 
 from xknx.cemi import CEMIFrame, CEMIMessageCode
 from xknx.cemi.cemi_frame import CEMIData, CEMIInfo
+from xknx.cemi.rf import RF_MEDIUM_INFO_TYPE
 from xknx.exceptions import CouldNotParseCEMI
 from xknx.telegram import GroupAddress, IndividualAddress
 
@@ -40,12 +41,25 @@ class LDataFrame:
     __slots__ = ("_control", "raw")
 
     def __init__(self, raw: bytes) -> None:
-        """Initialize LDataFrame. Raise CouldNotParseCEMI for anything else."""
+        """
+        Initialize LDataFrame. Raise CouldNotParseCEMI for anything else.
+
+        The length octet counts the octets of the TPDU but the first, so it has to
+        match the octets that follow; in a frame with RF medium information it is
+        void (00h) - KNX v01.04.02 - External Message Interface 03.06.03 -
+        §4.1.5.3.2.
+        """
         if len(raw) < 2 or raw[0] not in _L_DATA_CODES:
             raise CouldNotParseCEMI(f"No L_Data frame: {raw.hex()}")
         control = 2 + raw[1]
-        if len(raw) < control + _L_DATA_HEADER_LENGTH:
+        if len(raw) < control + _L_DATA_HEADER_LENGTH + 1:
             raise CouldNotParseCEMI(f"L_Data frame too short: {raw.hex()}")
+        if len(raw) != control + _L_DATA_HEADER_LENGTH + 1 + raw[
+            control + 6
+        ] and not _has_rf_medium_info(raw[2:control]):
+            raise CouldNotParseCEMI(
+                f"L_Data frame length octet doesn't match: {raw.hex()}"
+            )
         self.raw = raw
         # offset of control field 1
         self._control = control
@@ -114,10 +128,14 @@ class LDataFrame:
         )
 
     @property
-    def tpci(self) -> int | None:
-        """Return the first octet of the TPDU, None when the frame has none."""
-        offset = self._control + _L_DATA_HEADER_LENGTH
-        return self.raw[offset] if len(self.raw) > offset else None
+    def tpci(self) -> int:
+        """Return the first octet of the TPDU."""
+        return self.raw[self._control + _L_DATA_HEADER_LENGTH]
+
+    @property
+    def length(self) -> int:
+        """Return the length octet: the number of TPDU octets after the first."""
+        return self.raw[self._control + 6]
 
     def cemi_frame(self) -> CEMIFrame:
         """Return a CEMIFrame that an `Interface` sends as these octets."""
@@ -127,6 +145,17 @@ class LDataFrame:
     def __repr__(self) -> str:
         """Return object as readable string."""
         return f'<LDataFrame code="{self.code.name}" raw="{self.raw.hex()}" />'
+
+
+def _has_rf_medium_info(additional_info: bytes) -> bool:
+    """Return whether the additional information contains RF medium information."""
+    try:
+        return any(
+            info_type == RF_MEDIUM_INFO_TYPE
+            for info_type, _ in CEMIInfo(additional_info).items()
+        )
+    except CouldNotParseCEMI:
+        return False
 
 
 class _RawCEMIData(CEMIData):

@@ -399,18 +399,44 @@ async def test_cemi_received_callbacks() -> None:
     assert received.call_count == 2
 
 
-async def test_cemi_received_callback_takes_a_frame() -> None:
-    """Test a frame a callback takes is neither handled nor passed to later callbacks."""
+async def test_cemi_received_callback_observes_only() -> None:
+    """Test a callback returning True doesn't take the frame from xknx or later callbacks."""
     xknx = XKNX()
-    taking = MagicMock(return_value=True)
+    first = MagicMock(return_value=True)
     later = MagicMock(return_value=None)
-    xknx.cemi_handler.register_cemi_received_cb(taking)
+    xknx.cemi_handler.register_cemi_received_cb(first)
     xknx.cemi_handler.register_cemi_received_cb(later)
     xknx.cemi_handler.handle_raw_cemi(RAW_GROUP_WRITE)
-    taking.assert_called_once_with(RAW_GROUP_WRITE)
-    later.assert_not_called()
-    assert xknx.telegrams.empty()
-    taking.return_value = False
-    xknx.cemi_handler.handle_raw_cemi(RAW_GROUP_WRITE)
+    first.assert_called_once_with(RAW_GROUP_WRITE)
     later.assert_called_once_with(RAW_GROUP_WRITE)
+    assert not xknx.telegrams.empty()
+
+
+async def test_cemi_consumer_takes_a_frame() -> None:
+    """Test a frame the private consumer takes is not handled, but observed."""
+    xknx = XKNX()
+    observer = MagicMock(return_value=None)
+    consumer = MagicMock(return_value=True)
+    failing = MagicMock(side_effect=RuntimeError("bug"))
+    xknx.cemi_handler.register_cemi_received_cb(observer)
+    unregister_failing = xknx.cemi_handler._register_cemi_consumer(failing)
+    unregister = xknx.cemi_handler._register_cemi_consumer(consumer)
+    with patch("logging.Logger.exception") as mock_exception:
+        xknx.cemi_handler.handle_raw_cemi(RAW_GROUP_WRITE)
+    mock_exception.assert_called_once()
+    observer.assert_called_once_with(RAW_GROUP_WRITE)
+    consumer.assert_called_once_with(RAW_GROUP_WRITE)
+    assert xknx.telegrams.empty()
+
+    consumer.return_value = False
+    xknx.cemi_handler.handle_raw_cemi(RAW_GROUP_WRITE)
+    assert not xknx.telegrams.empty()
+    xknx.telegrams.get_nowait()
+
+    unregister_failing()
+    unregister()
+    unregister()
+    consumer.return_value = True
+    xknx.cemi_handler.handle_raw_cemi(RAW_GROUP_WRITE)
+    assert consumer.call_count == 2
     assert not xknx.telegrams.empty()

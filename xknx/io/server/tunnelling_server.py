@@ -10,7 +10,9 @@ server makes that interface a KNXnet/IP interface ("USB to IP bridge").
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 import logging
 import random
 import socket
@@ -97,8 +99,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger("xknx.log")
 knx_logger = logging.getLogger("xknx.knx")
 
-# Device Descriptor Type 0 "IP (prim) TP1 (sec)" - KNX v01.10.01 - Resources 03.05.01 -
-# §4.1.2.2
+# Device Descriptor Type 0 091Ah "IP (prim) TP1 (sec)" - KNX v01.10.01 - Resources
+# 03.05.01 - §4.1.2.2: the table has no mask for a KNXnet/IP tunnelling server without
+# routing, this is the only one with KNX IP as primary and TP1 as secondary medium
 DEFAULT_DEVICE_DESCRIPTOR: Final = 0x091A
 # without a value reported by the interface: what a standard frame carries
 DEFAULT_MAX_APDU_LENGTH: Final = 15
@@ -114,6 +117,11 @@ POINT_TO_POINT_TIMEOUT: Final = 6.0
 # TPCI of T_Disconnect - KNX v01.02.03 - Transport Layer 03.03.04 - §2
 _T_DISCONNECT: Final = 0x81
 MAX_DEVICE_MANAGEMENT_CONNECTIONS: Final = 4
+# L_Data.req frames of one tunnel waiting for the interface: more get a negative
+# L_Data.con over UDP, over TCP the server stops reading from that TCP connection
+MAX_BACKLOG: Final = 32
+# octets waiting to be sent to a TCP client: a client that doesn't read is closed
+TCP_WRITE_BUFFER_LIMIT: Final = 256 * 1024
 _EPHEMERAL_PORT_ATTEMPTS: Final = 20
 _DYNAMIC_PORTS_START: Final = 49152
 
@@ -138,24 +146,21 @@ _DEVICE_CAPABILITIES: Final = 0x0003
 # PID_KNXNETIP_DEVICE_STATE bit 0 "KNX Fault" - KNX v01.07.03 - Device Management
 # 03.08.03 - §2.5.20
 _DEVICE_STATE_KNX_FAULT: Final = 0x01
+# PID_IP_ASSIGNMENT_METHOD "manually" - KNX v01.07.03 - Device Management 03.08.03 -
+# §2.5.6: the server doesn't assign the host's IP address
+_IP_ASSIGNMENT_MANUALLY: Final = 0x01
+# PID_TTL default - KNX v01.07.03 - Device Management 03.08.03 - §2.5.18
+_DEFAULT_TTL: Final = 16
 
 
-def _refusal(status_code: ErrorCode, connection_type: ConnectRequestType) -> KNXIPFrame:
+def _refusal(status_code: ErrorCode) -> KNXIPFrame:
     """
     Return the CONNECT_RESPONSE refusing a connection.
 
-    Communication channel 0, an empty HPAI and for a tunnel a CRD with address
-    0.0.0 - clients evaluate the status code only.
+    Communication channel 0 and the status code, without data endpoint and CRD -
+    KNX v01.06.02 - Core 03.08.02 - §7.8.2.
     """
-    return KNXIPFrame.init_from_body(
-        ConnectResponse(
-            status_code=status_code,
-            crd=ConnectResponseData(
-                request_type=connection_type,
-                individual_address=IndividualAddress(0),
-            ),
-        )
-    )
+    return KNXIPFrame.init_from_body(ConnectResponse(status_code=status_code))
 
 
 class _Refused(Exception):
@@ -192,13 +197,22 @@ class _UDPPeer(Peer):
 class _UDPProtocol(asyncio.DatagramProtocol):
     """Hand the datagrams received on a socket of the server to the server."""
 
-    def __init__(self, server: KNXIPTunnellingServer) -> None:
-        """Initialize _UDPProtocol class."""
+    def __init__(
+        self, server: KNXIPTunnellingServer, discovery_only: bool = False
+    ) -> None:
+        """
+        Initialize _UDPProtocol class.
+
+        A socket that is the discovery endpoint only passes SEARCH_REQUESTs on.
+        """
         self._server = server
+        self._discovery_only = discovery_only
 
     def datagram_received(self, data: bytes, addr: tuple[str | int, int]) -> None:
         """Handle a received datagram. Callback."""
-        self._server.datagram_received(data, (str(addr[0]), addr[1]))
+        self._server.datagram_received(
+            data, (str(addr[0]), addr[1]), self._discovery_only
+        )
 
     def error_received(self, exc: Exception) -> None:
         """Log an error of the socket. Callback."""
@@ -223,6 +237,7 @@ class _TCPStream(asyncio.Protocol, Peer):
         self._buffer = b""
         self._peername: tuple[str, int] = ("", 0)
         self._idle_handle: asyncio.TimerHandle | None = None
+        self._paused = False
 
     @property
     def address(self) -> tuple[str, int]:
@@ -240,12 +255,19 @@ class _TCPStream(asyncio.Protocol, Peer):
 
     def data_received(self, data: bytes) -> None:
         """Handle received octets. Callback."""
-        # the ProactorEventLoop on Windows may pass a bytearray
-        raw = self._buffer + bytes(data)
-        self._buffer = b""
         if not self._server.has_connections(self):
             self.restart_idle_timeout()
+        # the ProactorEventLoop on Windows may pass a bytearray
+        self._process(bytes(data))
+
+    def _process(self, data: bytes) -> None:
+        """Handle the received frames - up to a full backlog of a tunnel."""
+        raw = self._buffer + data
+        self._buffer = b""
         while raw and self._transport is not None:
+            if self._paused:
+                self._buffer = raw
+                return
             try:
                 knxipframe, raw = KNXIPFrame.from_knx(raw)
             except IncompleteKNXIPFrame:
@@ -270,13 +292,25 @@ class _TCPStream(asyncio.Protocol, Peer):
                     self._buffer = raw
                     return
                 knx_logger.debug(
-                    "KNXnet/IP server: skipping unsupported frame from %s: %s",
+                    "KNXnet/IP server: unsupported frame from %s: %s",
                     self._peername,
                     err,
                 )
+                self._server.unparsable_frame_received(raw[:total_length], self)
                 raw = raw[total_length:]
                 continue
             self._server.frame_received(knxipframe, self)
+
+    def set_paused(self, paused: bool) -> None:
+        """Stop or continue reading while a tunnel of this TCP connection has a full backlog."""
+        if paused == self._paused or self._transport is None:
+            return
+        self._paused = paused
+        if paused:
+            self._transport.pause_reading()
+            return
+        self._transport.resume_reading()
+        self._process(b"")
 
     def connection_lost(self, exc: Exception | None) -> None:
         """Close the connections of this TCP connection. Callback."""
@@ -288,8 +322,20 @@ class _TCPStream(asyncio.Protocol, Peer):
         self._server.tcp_stream_closed(self)
 
     def send(self, knxipframe: KNXIPFrame) -> None:
-        """Send a KNX/IP frame over the connection."""
+        """
+        Send a KNX/IP frame over the connection.
+
+        A client that doesn't read what the server sends is disconnected once
+        TCP_WRITE_BUFFER_LIMIT octets wait for it.
+        """
         if self._transport is None or self._transport.is_closing():
+            return
+        if self._transport.get_write_buffer_size() > TCP_WRITE_BUFFER_LIMIT:
+            logger.info(
+                "KNXnet/IP server: closing TCP connection %s, which doesn't read",
+                self._peername,
+            )
+            self._transport.abort()
             return
         knx_logger.debug("Sending to %s: %s", self._peername, knxipframe)
         self._transport.write(knxipframe.to_knx())
@@ -322,6 +368,28 @@ def _default_mac_address() -> bytes:
     return uuid.getnode().to_bytes(6, "big")
 
 
+@dataclass(frozen=True, slots=True)
+class ServerDeviceInformation:
+    """
+    How a `KNXIPTunnellingServer` describes itself as a KNX device.
+
+    Every field is optional. `individual_address` is the server's own address,
+    by default `xknx.current_address`. The MAC address defaults to the host's,
+    the serial number is derived from it. `medium` and `max_apdu_length` default
+    to what a KNX USB interface reported, else TP1 and 15. `device_descriptor`
+    (mask version) and `manufacturer_code` are reported in the self description,
+    the Tunnelling Feature services and the Device Object.
+    """
+
+    individual_address: IndividualAddress | str | None = None
+    mac_address: bytes | None = None
+    serial_number: bytes | None = None
+    medium: KNXMedium | None = None
+    max_apdu_length: int | None = None
+    device_descriptor: int = DEFAULT_DEVICE_DESCRIPTOR
+    manufacturer_code: int = 0x0000
+
+
 class KNXIPTunnellingServer:
     """
     A KNXnet/IP tunnelling server forwarding to the bus connection of an XKNX instance.
@@ -342,17 +410,25 @@ class KNXIPTunnellingServer:
     (KNX v01.07.03 - Device Management 03.08.03 - §4.2) read the server's own Device
     Object and KNXnet/IP Parameter Object; every Property is read-only.
 
+    Each tunnel has a backlog of MAX_BACKLOG L_Data.req frames, which are sent
+    through the interface in turn with the other tunnels'.
+
     The interface of `xknx` receives point-to-point frames for its own address
     only (and acknowledges only those on the bus). So with `map_point_to_point`
-    (the default, but for a routing connection, which receives every frame) a
-    tunnel's point-to-point frames go out with the interface's own address, and
-    the partner's frames to it go back to that tunnel only, not to `xknx`. A
-    partner belongs to one tunnel until `POINT_TO_POINT_TIMEOUT` after the last
-    frame or a T_Disconnect; another tunnel's frames to it get a negative
-    L_Data.con meanwhile. The source address is part of the MAC of a Data Secure
-    frame, so a tunnel's mapped Data Secure frames can't be verified by the
-    partner; and while a tunnel is connected to a partner, `xknx`'s own
-    connection to it gets no answers.
+    (off by default, and ignored for a routing connection, which receives every
+    frame) a tunnel's point-to-point frames go out with the interface's own
+    address, and the partner's frames to it go back to that tunnel only, not to
+    `xknx`. That departs from KNX v01.07.01 - Tunnelling 03.08.04 - §2.2.2, by
+    which a frame with a source address other than 0.0.0 is sent unchanged: it
+    lets a tunnel reach devices through an interface that has only one
+    individual address, e.g. a KNX USB interface, which can neither acknowledge
+    frames for the tunnelling addresses on the bus nor receive point-to-point
+    frames for them. A partner belongs to one tunnel until
+    `POINT_TO_POINT_TIMEOUT` after the last frame or a T_Disconnect; another
+    tunnel's frames to it get a negative L_Data.con meanwhile. The source address
+    is part of the MAC of a Data Secure frame, so a tunnel's mapped Data Secure
+    frames can't be verified by the partner; and while a tunnel is connected to
+    a partner, `xknx`'s own connection to it gets no answers.
     """
 
     __slots__ = (
@@ -361,27 +437,26 @@ class KNXIPTunnellingServer:
         "_connections",
         "_disconnect_responses",
         "_forwarder",
+        "_individual_address",
         "_mac_address",
         "_multicast_transport",
         "_partners",
         "_port",
-        "_send_queue",
+        "_ready",
         "_serial_number",
+        "_stopping",
         "_tcp_server",
         "_tcp_streams",
         "_transport",
         "_unregister_callbacks",
+        "_work",
         "busmonitor",
-        "device_descriptor",
+        "device_information",
         "discovery",
         "heartbeat_timeout",
-        "individual_address",
         "individual_addresses",
         "local_ip",
-        "manufacturer_code",
         "map_point_to_point",
-        "max_apdu_length",
-        "medium",
         "multicast_group",
         "multicast_port",
         "name",
@@ -399,31 +474,25 @@ class KNXIPTunnellingServer:
         discovery: bool = True,
         tcp: bool = True,
         busmonitor: bool = False,
+        map_point_to_point: bool = False,
+        *,
+        device_information: ServerDeviceInformation | None = None,
         multicast_group: str = DEFAULT_MCAST_GRP,
         multicast_port: int = DEFAULT_MCAST_PORT,
-        individual_address: IndividualAddress | str | None = None,
-        serial_number: bytes | None = None,
-        mac_address: bytes | None = None,
-        medium: KNXMedium | None = None,
-        device_descriptor: int = DEFAULT_DEVICE_DESCRIPTOR,
-        manufacturer_code: int = 0x0000,
-        max_apdu_length: int | None = None,
         heartbeat_timeout: float = 120.0,
-        map_point_to_point: bool | None = None,
     ) -> None:
         """
         Initialize KNXIPTunnellingServer class.
 
         `individual_addresses` are the addresses of the tunnels, one per tunnel
-        (PID_ADDITIONAL_INDIVIDUAL_ADDRESSES); `individual_address` is the
-        server's own address, by default `xknx.current_address`. `port` is the
-        UDP and TCP port of the control and data endpoints; with `discovery` the
-        server also answers SEARCH_REQUESTs sent to `multicast_group` on
-        `multicast_port`. The MAC address defaults to the host's, the serial
-        number is derived from it. `medium` and `max_apdu_length` default to
-        what a KNX USB interface reported, else TP1 and 15. `map_point_to_point`
-        (None: unless `xknx` is connected by routing) sends the tunnels'
-        point-to-point frames with the interface's own address, see above.
+        (PID_ADDITIONAL_INDIVIDUAL_ADDRESSES). `port` is the UDP and TCP port of
+        the control and data endpoints, bound to `local_ip`; with `discovery` the
+        server also answers SEARCH_REQUESTs sent to the KNXnet/IP system setup
+        multicast address. `map_point_to_point` sends the tunnels' point-to-point
+        frames with the interface's own address, see above. `device_information`
+        describes the server as a KNX device. The keyword-only `multicast_group`,
+        `multicast_port` and `heartbeat_timeout` (120 s - KNX v01.06.02 - Core
+        03.08.02 - §5.4) are for tests and special setups.
         """
         self.xknx = xknx
         self.individual_addresses = [
@@ -440,27 +509,26 @@ class KNXIPTunnellingServer:
         self.discovery = discovery
         self.tcp = tcp
         self.busmonitor = busmonitor
+        self.map_point_to_point = map_point_to_point
+        self.device_information = device_information or ServerDeviceInformation()
         self.multicast_group = multicast_group
         self.multicast_port = multicast_port
-        self.individual_address = (
-            IndividualAddress(individual_address)
-            if individual_address is not None
+        self.heartbeat_timeout = heartbeat_timeout
+        self._individual_address = (
+            IndividualAddress(self.device_information.individual_address)
+            if self.device_information.individual_address is not None
             else None
         )
-        self._mac_address = mac_address or _default_mac_address()
+        self._mac_address = (
+            self.device_information.mac_address or _default_mac_address()
+        )
         if len(self._mac_address) != 6:
             raise ConversionError("A MAC address has 6 octets")
-        self._serial_number = serial_number or (
+        self._serial_number = self.device_information.serial_number or (
             XKNX_SERIAL_NUMBER[:2] + self._mac_address[2:]
         )
         if len(self._serial_number) != 6:
             raise ConversionError("A KNX serial number has 6 octets")
-        self.medium = medium
-        self.device_descriptor = device_descriptor
-        self.manufacturer_code = manufacturer_code
-        self.max_apdu_length = max_apdu_length
-        self.heartbeat_timeout = heartbeat_timeout
-        self.map_point_to_point = map_point_to_point
 
         self._port = port
         self._transport: asyncio.DatagramTransport | None = None
@@ -470,9 +538,10 @@ class KNXIPTunnellingServer:
         self._connections: dict[int, ServerConnection] = {}
         self._channel = 0
         self._disconnect_responses: dict[int, asyncio.Future[None]] = {}
-        self._send_queue: asyncio.Queue[tuple[ServerConnection, LDataFrame]] = (
-            asyncio.Queue()
-        )
+        # the tunnels with frames in their backlog, in the order they are served
+        self._ready: deque[ServerConnection] = deque()
+        self._work = asyncio.Event()
+        self._stopping = False
         self._forwarder: asyncio.Task[None] | None = None
         self._unregister_callbacks: list[Callable[[], None]] = []
         self._bus_connected = False
@@ -526,9 +595,13 @@ class KNXIPTunnellingServer:
                 raise
             else:
                 break
+        self._stopping = False
         self._bus_connected = self._bus_is_connected()
         self._unregister_callbacks = [
-            self.xknx.cemi_handler.register_cemi_received_cb(self._cemi_received),
+            # the consumer takes the answers of mapped point-to-point partners
+            self.xknx.cemi_handler._register_cemi_consumer(  # noqa: SLF001 # pylint: disable=protected-access
+                self._cemi_received
+            ),
             self.xknx.connection_manager.register_connection_state_changed_cb(
                 self._connection_state_changed
             ),
@@ -536,6 +609,7 @@ class KNXIPTunnellingServer:
         self._forwarder = asyncio.create_task(
             self._forward_requests(), name="KNXnet/IP server forwarder"
         )
+        self._forwarder.add_done_callback(_forwarder_done)
         logger.info(
             "KNXnet/IP tunnelling server listening on %s:%s",
             self.local_ip,
@@ -543,9 +617,18 @@ class KNXIPTunnellingServer:
         )
 
     async def _open_endpoints(self, port: int) -> None:
-        """Open the UDP socket, the multicast listener and the TCP server on a port."""
+        """
+        Open the UDP socket, the multicast listener and the TCP server on a port.
+
+        On all interfaces the socket of the control and data endpoints is the
+        discovery endpoint as well. Bound to a specific `local_ip` it can't be:
+        Linux and macOS don't deliver multicast datagrams to it, and bound to all
+        interfaces it would be reachable on every one. Then a socket of its own
+        receives the SEARCH_REQUESTs, and only them.
+        """
         loop = asyncio.get_running_loop()
-        join_multicast = self.discovery and self.multicast_port == port
+        same_port = self.discovery and self.multicast_port == port
+        join_multicast = same_port and self.local_ip == "0.0.0.0"
         if self.tcp:
             # an ephemeral port is taken from TCP
             self._tcp_server = await loop.create_server(
@@ -554,25 +637,31 @@ class KNXIPTunnellingServer:
                 port=port,
             )
             port = self._tcp_server.sockets[0].getsockname()[1]
-        sock = self._create_udp_socket(join_multicast, port)
+        sock = self._create_udp_socket(
+            join_multicast, port, share_port=same_port and not join_multicast
+        )
         self._transport, _ = await loop.create_datagram_endpoint(
             lambda: _UDPProtocol(self), sock=sock
         )
         self._port = self._transport.get_extra_info("sockname")[1]
         if self.discovery and not join_multicast:
-            await self._start_multicast_listener()
+            await self._start_multicast_listener(
+                self._port if same_port else self.multicast_port
+            )
 
-    def _create_udp_socket(self, join_multicast: bool, port: int) -> socket.socket:
+    def _create_udp_socket(
+        self, join_multicast: bool, port: int, share_port: bool = False
+    ) -> socket.socket:
         """
         Return the socket of the control and data endpoints.
 
-        Joined to the multicast group it is the discovery endpoint as well. Bound to
-        a specific address Linux and macOS don't deliver multicast datagrams to it,
-        so it is bound to all interfaces then.
+        Joined to the multicast group it is the discovery endpoint as well, bound
+        to all interfaces. `share_port`: a multicast listener is opened on the same
+        port.
         """
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            if join_multicast and sys.platform != "win32":
+            if (join_multicast or share_port) and sys.platform != "win32":
                 # share the discovery port with other multicast listeners
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind(("" if join_multicast else self.local_ip, port))
@@ -603,17 +692,17 @@ class KNXIPTunnellingServer:
             raise
         return sock
 
-    async def _start_multicast_listener(self) -> None:
-        """Receive the SEARCH_REQUESTs on a discovery port other than the server's port."""
+    async def _start_multicast_listener(self, port: int) -> None:
+        """Receive the SEARCH_REQUESTs on a socket of their own - the discovery endpoint."""
         try:
             sock = UDPTransport.create_multicast_sock(
-                self.local_ip, (self.multicast_group, self.multicast_port)
+                self.local_ip, (self.multicast_group, port)
             )
         except OSError as err:
             logger.warning(
                 "KNXnet/IP server could not listen on %s:%s for discovery: %s",
                 self.multicast_group,
-                self.multicast_port,
+                port,
                 err,
             )
             return
@@ -621,42 +710,58 @@ class KNXIPTunnellingServer:
             self._multicast_transport,
             _,
         ) = await asyncio.get_running_loop().create_datagram_endpoint(
-            lambda: _UDPProtocol(self), sock=sock
+            lambda: _UDPProtocol(self, discovery_only=True), sock=sock
         )
 
     async def stop(self) -> None:
-        """Disconnect every client and close the endpoints."""
+        """
+        Disconnect every client and close the endpoints.
+
+        No connection is accepted while the server stops, and the endpoints are
+        closed also when `stop()` is cancelled.
+        """
+        self._stopping = True
         for unregister in self._unregister_callbacks:
             unregister()
         self._unregister_callbacks = []
-        connections = list(self._connections.values())
-        waiting: list[asyncio.Future[None]] = []
-        loop = asyncio.get_running_loop()
-        for connection in connections:
-            response: asyncio.Future[None] = loop.create_future()
-            self._disconnect_responses[connection.communication_channel] = response
-            waiting.append(response)
-            self._send_disconnect_request(connection)
-        if waiting:
-            await asyncio.wait(waiting, timeout=DISCONNECT_RESPONSE_TIMEOUT)
+        try:
+            waiting: list[asyncio.Future[None]] = []
+            loop = asyncio.get_running_loop()
+            for connection in list(self._connections.values()):
+                response: asyncio.Future[None] = loop.create_future()
+                self._disconnect_responses[connection.communication_channel] = response
+                waiting.append(response)
+                self._send_disconnect_request(connection)
+            if waiting:
+                await asyncio.wait(waiting, timeout=DISCONNECT_RESPONSE_TIMEOUT)
+        finally:
+            await self._close()
+
+    async def _close(self) -> None:
+        """Forget every connection, stop the forwarder and close the endpoints."""
         self._disconnect_responses.clear()
-        for connection in connections:
+        for connection in list(self._connections.values()):
             self._remove_connection(connection)
-        if self._forwarder is not None:
-            self._forwarder.cancel()
-            self._forwarder = None
+        self._ready.clear()
+        forwarder, self._forwarder = self._forwarder, None
+        if forwarder is not None:
+            forwarder.cancel()
         for stream in list(self._tcp_streams):
             stream.close()
-        if self._tcp_server is not None:
-            self._tcp_server.close()
-            await self._tcp_server.wait_closed()
-            self._tcp_server = None
+        tcp_server, self._tcp_server = self._tcp_server, None
+        if tcp_server is not None:
+            tcp_server.close()
         if self._multicast_transport is not None:
             self._multicast_transport.close()
             self._multicast_transport = None
         if self._transport is not None:
             self._transport.close()
             self._transport = None
+        # everything is closed: waiting for the tasks is all that is left
+        if forwarder is not None:
+            await asyncio.wait([forwarder])
+        if tcp_server is not None:
+            await tcp_server.wait_closed()
 
     ####################
     #
@@ -674,8 +779,15 @@ class KNXIPTunnellingServer:
         except OSError as err:
             logger.debug("KNXnet/IP server could not send to %s: %s", address, err)
 
-    def datagram_received(self, data: bytes, address: tuple[str, int]) -> None:
-        """Parse and handle a datagram received on a UDP socket."""
+    def datagram_received(
+        self, data: bytes, address: tuple[str, int], discovery_only: bool = False
+    ) -> None:
+        """
+        Parse and handle a datagram received on a UDP socket.
+
+        `discovery_only`: received on the discovery endpoint, which takes
+        SEARCH_REQUESTs only.
+        """
         try:
             knxipframe, _ = KNXIPFrame.from_knx(data)
         except (CouldNotParseKNXIP, ConversionError) as err:
@@ -685,7 +797,16 @@ class KNXIPTunnellingServer:
                 err,
                 data.hex(),
             )
-            self._refuse_unparsable_connect_request(data, address)
+            if not discovery_only:
+                self.unparsable_frame_received(data, _UDPPeer(self, address))
+            return
+        if discovery_only and not isinstance(
+            knxipframe.body, SearchRequest | SearchRequestExtended
+        ):
+            knx_logger.debug(
+                "KNXnet/IP server: ignoring %s on the discovery endpoint",
+                knxipframe.body,
+            )
             return
         self.frame_received(knxipframe, _UDPPeer(self, address))
 
@@ -721,9 +842,11 @@ class KNXIPTunnellingServer:
         elif isinstance(body, DisconnectRequest):
             self._disconnect_request_received(body, source)
         elif isinstance(body, DisconnectResponse):
-            if response := self._disconnect_responses.get(
-                body.communication_channel_id
-            ):
+            if (
+                response := self._disconnect_responses.get(
+                    body.communication_channel_id
+                )
+            ) and self._connection(body.communication_channel_id, source, control=True):
                 if not response.done():
                     response.set_result(None)
         elif isinstance(body, TunnellingFeatureGet | TunnellingFeatureSet):
@@ -748,22 +871,38 @@ class KNXIPTunnellingServer:
             return source
         if hpai.protocol is not HostProtocol.IPV4_UDP:
             return None
-        if hpai.route_back and hpai.port == 0:
+        # `route_back` only says that the IP address is 0.0.0.0, whatever the port
+        ip_address_zero = hpai.route_back
+        port_zero = hpai.port == 0
+        if ip_address_zero and port_zero:
             return source
-        if hpai.route_back or hpai.port == 0:
+        if ip_address_zero or port_zero:
             return None
         return _UDPPeer(self, hpai.addr_tuple)
 
     def _connection(
-        self, communication_channel: int, source: Peer
+        self, communication_channel: int, source: Peer, control: bool = False
     ) -> ServerConnection | None:
-        """Return the connection of a channel - only through the TCP connection or over UDP it was opened with."""
+        """
+        Return the connection of a channel - None for a frame from anyone but its client.
+
+        A TCP channel is bound to its TCP connection - KNX v01.06.02 - Core 03.08.02
+        - §8.4.3.5. A UDP channel takes frames from the IP address of the client's
+        data endpoint, `control` frames (CONNECTIONSTATE_REQUEST,
+        DISCONNECT_REQUEST, DISCONNECT_RESPONSE) from the IP address of its
+        control endpoint: that is where the CONNECT_REQUEST came from for a route
+        back endpoint. The port isn't compared, as a client may change its control
+        endpoint with every control request (§8.6.3.3).
+        """
         connection = self._connections.get(communication_channel)
         if connection is None:
             return None
         if connection.tcp:
             return connection if connection.data_peer is source else None
-        return connection if source.protocol is HostProtocol.IPV4_UDP else None
+        if source.protocol is not HostProtocol.IPV4_UDP:
+            return None
+        peer = connection.control_peer if control else connection.data_peer
+        return connection if source.address[0] == peer.address[0] else None
 
     def _sequenced(
         self,
@@ -774,16 +913,21 @@ class KNXIPTunnellingServer:
         """
         Acknowledge a request of a client and return whether to process it.
 
-        The expected sequence counter is acknowledged and processed, one less than
-        expected is acknowledged again and discarded, any other is discarded -
-        KNX v01.07.01 - Tunnelling 03.08.04 - §2.6.1. On TCP the sequence counter
-        isn't evaluated and nothing is acknowledged (§2.6.2).
+        The expected sequence counter is acknowledged and processed. A tunnel's
+        request with one less than expected is acknowledged again and discarded,
+        any other is discarded - KNX v01.07.01 - Tunnelling 03.08.04 - §2.6.1. A
+        DEVICE_CONFIGURATION_REQUEST with any unexpected sequence counter is
+        discarded without acknowledgement - KNX v01.07.03 - Device Management
+        03.08.03 - §2.3.2. On TCP the sequence counter isn't evaluated and nothing
+        is acknowledged (Tunnelling §2.6.2, Device Management §2.3.2).
         """
         if connection.tcp:
             connection.alive()
             return True
         verdict = connection.sequence_in.evaluate(sequence_counter)
-        if verdict is SequenceVerdict.OUT_OF_ORDER:
+        if verdict is SequenceVerdict.OUT_OF_ORDER or (
+            verdict is SequenceVerdict.REPEATED and not connection.is_tunnel
+        ):
             knx_logger.debug(
                 "KNXnet/IP server: discarding frame of channel %s with sequence counter %s, expected %s",
                 connection.communication_channel,
@@ -860,21 +1004,36 @@ class KNXIPTunnellingServer:
             # Medium Status: COMMUNICATION_IMPOSSIBLE
             bytes((0x00 if self._bus_is_connected() else 0x01, 0x00))
             + self._max_apdu_length().to_bytes(2, "big")
-            + self.device_descriptor.to_bytes(2, "big")
+            + self.device_information.device_descriptor.to_bytes(2, "big")
         )
         return dib
 
     def _tunnelling_information(self) -> DIBTunnelingInfo:
-        """Return the Tunnelling Information DIB - KNX v01.06.02 - Core 03.08.02 - §7.5.4.8."""
-        used = self._used_addresses()
-        dib = DIBTunnelingInfo(
-            slots={
-                address: TunnelingSlotStatus(
-                    usable=True, authorized=True, free=address not in used
+        """
+        Return the Tunnelling Information DIB - KNX v01.06.02 - Core 03.08.02 - §7.5.4.8.
+
+        An occupied slot shows the address its tunnel currently uses. A slot is
+        not usable while the interface has no bus connection, nor a free one
+        while the bus monitor tunnel is open (KNX v01.07.01 - Tunnelling 03.08.04
+        - §5.4.3.3.3).
+        """
+        connected = self._bus_is_connected()
+        occupied = self._occupied_slots()
+        busmonitor_open = self.busmonitor and bool(occupied)
+        slots: dict[IndividualAddress, TunnelingSlotStatus] = {}
+        for slot in self.individual_addresses:
+            if (connection := occupied.get(slot)) is not None:
+                assert connection.individual_address is not None
+                slots[connection.individual_address] = TunnelingSlotStatus(
+                    usable=connected, authorized=True, free=False
                 )
-                for address in self.individual_addresses
-            }
-        )
+            else:
+                slots[slot] = TunnelingSlotStatus(
+                    usable=connected and not busmonitor_open,
+                    authorized=True,
+                    free=True,
+                )
+        dib = DIBTunnelingInfo(slots=slots)
         dib.max_apdu_length = self._max_apdu_length()
         return dib
 
@@ -887,11 +1046,13 @@ class KNXIPTunnellingServer:
         """
         Answer a SEARCH_REQUEST or SEARCH_REQUEST_EXTENDED - KNX v01.06.02 - Core 03.08.02 - §7.6.
 
-        Discovery is UDP only. The server is never in programming mode, so it
-        doesn't answer a "Select By Programming Mode" SRP, nor one with an unknown
-        type and the mandatory bit set.
+        A SEARCH_REQUEST is UDP only, a SEARCH_REQUEST_EXTENDED may also be sent
+        to the control endpoint over TCP (§7.6.3.1). The server is never in
+        programming mode, so it doesn't answer a "Select By Programming Mode" SRP,
+        nor one with an unknown type and the mandatory bit set; an unknown SRP
+        without it is ignored (§7.6.3.3.1).
         """
-        if source.protocol is not HostProtocol.IPV4_UDP:
+        if extended is None and source.protocol is not HostProtocol.IPV4_UDP:
             return
         if (peer := self._resolve(discovery_endpoint, source)) is None:
             return
@@ -914,9 +1075,8 @@ class KNXIPTunnellingServer:
                         return
                     if not families.supports(family, srp.data[1]):
                         return
-                elif (
+                elif srp.mandatory and (
                     srp.type is not SearchRequestParameterType.REQUEST_DIBS
-                    and srp.mandatory
                 ):
                     return
             response = SearchResponseExtended(
@@ -953,12 +1113,20 @@ class KNXIPTunnellingServer:
     ####################
 
     def _connect_request_received(self, request: ConnectRequest, source: Peer) -> None:
-        """Answer a CONNECT_REQUEST - KNX v01.06.02 - Core 03.08.02 - §7.8.1."""
+        """
+        Answer a CONNECT_REQUEST - KNX v01.06.02 - Core 03.08.02 - §7.8.1.
+
+        A client with a route back data endpoint gets a route back data endpoint
+        of the server (§8.4.3.4.3). While the server stops, every connection is
+        refused with E_NO_MORE_CONNECTIONS.
+        """
         control_peer = self._resolve(request.control_endpoint, source)
         data_peer = self._resolve(request.data_endpoint, source)
         if control_peer is None or data_peer is None:
             return
         try:
+            if self._stopping:
+                raise _Refused(ErrorCode.E_NO_MORE_CONNECTIONS)
             connection = self._open_connection(request, control_peer, data_peer)
         except _Refused as refused:
             logger.debug(
@@ -966,15 +1134,16 @@ class KNXIPTunnellingServer:
                 control_peer.address,
                 refused.status_code.name,
             )
-            control_peer.send(
-                _refusal(refused.status_code, request.cri.connection_type)
-            )
+            control_peer.send(_refusal(refused.status_code))
             return
         control_peer.send(
             KNXIPFrame.init_from_body(
                 ConnectResponse(
                     communication_channel=connection.communication_channel,
-                    data_endpoint=self._control_endpoint(data_peer),
+                    data_endpoint=HPAI()
+                    if data_peer.protocol is HostProtocol.IPV4_UDP
+                    and request.data_endpoint.route_back
+                    else self._control_endpoint(data_peer),
                     crd=ConnectResponseData(
                         request_type=connection.connection_type,
                         individual_address=connection.individual_address,
@@ -1034,24 +1203,27 @@ class KNXIPTunnellingServer:
         """
         Return the individual address of a new tunnel. Raise _Refused otherwise.
 
-        KNX v01.07.01 - Tunnelling 03.08.04 - §5.4.3.3: no free address at all is
-        E_NO_MORE_CONNECTIONS, an unsupported layer E_TUNNELLING_LAYER; with an
+        KNX v01.07.01 - Tunnelling 03.08.04 - §5.4.3.3, Figure 6: while slots are
+        free, an unsupported layer is E_TUNNELLING_LAYER (step 4.a). With an
         Extended CRI an address that is no tunnelling address is
-        E_NO_TUNNELLING_ADDRESS, one in use E_CONNECTION_IN_USE. Only one
-        tunnel is open with an interface in bus monitor mode (§2.2.4), and
-        without a bus connection a tunnel is refused with E_KNX_CONNECTION
-        (§5.4.3.3.3).
+        E_NO_TUNNELLING_ADDRESS (step 6), one in use E_CONNECTION_IN_USE (step
+        8); with a Basic CRI no free slot is E_NO_MORE_CONNECTIONS (step 9). Only
+        one tunnel is open with an interface in bus monitor mode (§2.2.4) - while
+        it is, E_NO_MORE_CONNECTIONS -, and without a bus connection a tunnel is
+        refused with E_KNX_CONNECTION (§5.4.3.3.3).
         """
-        used = self._used_addresses()
-        free = [address for address in self.individual_addresses if address not in used]
-        if not free or (self.busmonitor and used):
+        occupied = self._occupied_slots()
+        if self.busmonitor and occupied:
+            raise _Refused(ErrorCode.E_NO_MORE_CONNECTIONS)
+        free = [slot for slot in self.individual_addresses if slot not in occupied]
+        if not free and requested is None:
             raise _Refused(ErrorCode.E_NO_MORE_CONNECTIONS)
         supported_layer = (
             TunnellingLayer.BUSMONITOR_LAYER
             if self.busmonitor
             else TunnellingLayer.DATA_LINK_LAYER
         )
-        if layer is not supported_layer:
+        if free and layer is not supported_layer:
             raise _Refused(ErrorCode.E_TUNNELLING_LAYER)
         if not self._bus_is_connected():
             raise _Refused(ErrorCode.E_KNX_CONNECTION)
@@ -1059,16 +1231,16 @@ class KNXIPTunnellingServer:
             return free[0]
         if requested not in self.individual_addresses:
             raise _Refused(ErrorCode.E_NO_TUNNELLING_ADDRESS)
-        if requested in used:
+        if requested in occupied:
             raise _Refused(ErrorCode.E_CONNECTION_IN_USE)
         return requested
 
-    def _used_addresses(self) -> set[IndividualAddress]:
-        """Return the individual addresses of the open tunnels."""
+    def _occupied_slots(self) -> dict[IndividualAddress, ServerConnection]:
+        """Return the open tunnels by the tunnelling address assigned to them."""
         return {
-            connection.individual_address
+            connection.slot: connection
             for connection in self._connections.values()
-            if connection.individual_address is not None
+            if connection.slot is not None
         }
 
     def _free_channel(self) -> int:
@@ -1092,7 +1264,7 @@ class KNXIPTunnellingServer:
             return
         channel = request.communication_channel_id
         status_code = ErrorCode.E_NO_ERROR
-        if (connection := self._connection(channel, source)) is None:
+        if (connection := self._connection(channel, source, control=True)) is None:
             status_code = ErrorCode.E_CONNECTION_ID
         else:
             connection.alive()
@@ -1111,7 +1283,7 @@ class KNXIPTunnellingServer:
     ) -> None:
         """Answer a DISCONNECT_REQUEST and close the connection - KNX v01.06.02 - Core 03.08.02 - §5.5."""
         channel = request.communication_channel_id
-        connection = self._connection(channel, source)
+        connection = self._connection(channel, source, control=True)
         peer = self._resolve(request.control_endpoint, source)
         if peer is None:
             if connection is None:
@@ -1169,11 +1341,12 @@ class KNXIPTunnellingServer:
         for partner, (owner, _) in list(self._partners.items()):
             if owner is connection:
                 del self._partners[partner]
+        connection.backlog.clear()
         connection.stop()
-        if isinstance(connection.data_peer, _TCPStream) and not self.has_connections(
-            connection.data_peer
-        ):
-            connection.data_peer.restart_idle_timeout()
+        if isinstance(connection.data_peer, _TCPStream):
+            self._update_reading(connection.data_peer)
+            if not self.has_connections(connection.data_peer):
+                connection.data_peer.restart_idle_timeout()
 
     def has_connections(self, stream: _TCPStream) -> bool:
         """Return whether a TCP connection carries a KNXnet/IP connection."""
@@ -1221,10 +1394,13 @@ class KNXIPTunnellingServer:
         Handle the cEMI frame of a tunnel.
 
         An L_Data.req is queued for the interface - with source 0.0.0 with the
-        tunnel's address (KNX v01.07.01 - Tunnelling 03.08.04 - §2.2.2); a bus
-        monitor tunnel sends nothing (§2.4). M_PropRead.req and M_PropWrite.req
-        are answered for the server's own Interface Objects. M_Reset.req doesn't
-        restart the interface, which the other clients use as well.
+        tunnel's address, any other source unchanged (KNX v01.07.01 - Tunnelling
+        03.08.04 - §2.2.2); a bus monitor tunnel sends nothing (§2.4). A frame
+        longer than the maximum APDU length, or one more than MAX_BACKLOG frames
+        wait for, gets a negative L_Data.con. M_PropRead.req, M_PropWrite.req and
+        the function property services are answered for the server's own
+        Interface Objects. M_Reset.req doesn't restart the interface, which the
+        other clients use as well.
         """
         code = raw[0] if raw else None
         if code == CEMIMessageCode.L_DATA_REQ.value:
@@ -1236,7 +1412,14 @@ class KNXIPTunnellingServer:
                 return
             if frame.source.raw == 0 and connection.individual_address is not None:
                 frame = frame.with_source(connection.individual_address)
-            self._send_queue.put_nowait((connection, frame))
+            if frame.length > self._max_apdu_length():
+                logger.debug(
+                    "KNXnet/IP server: L_Data.req longer than the maximum APDU length %s",
+                    raw.hex(),
+                )
+                self._confirm_negatively(connection, frame)
+                return
+            self._queue_request(connection, frame)
             return
         if (
             response := property_service_response(
@@ -1267,60 +1450,111 @@ class KNXIPTunnellingServer:
                 )
             )
 
+    def _confirm_negatively(
+        self, connection: ServerConnection, frame: LDataFrame
+    ) -> None:
+        """Send a tunnel the negative L_Data.con for one of its L_Data.req frames."""
+        self._send_cemi(
+            connection,
+            frame.with_code(CEMIMessageCode.L_DATA_CON, confirm_error=True).raw,
+        )
+
+    def _queue_request(self, connection: ServerConnection, frame: LDataFrame) -> None:
+        """
+        Add an L_Data.req to the backlog of its tunnel.
+
+        A full backlog stops the reading from its TCP connection; over UDP a frame
+        beyond it gets a negative L_Data.con.
+        """
+        if len(connection.backlog) >= MAX_BACKLOG:
+            logger.debug(
+                "KNXnet/IP server: backlog of channel %s is full",
+                connection.communication_channel,
+            )
+            self._confirm_negatively(connection, frame)
+            return
+        connection.backlog.append(frame)
+        if len(connection.backlog) == 1:
+            self._ready.append(connection)
+            self._work.set()
+        if isinstance(connection.data_peer, _TCPStream):
+            self._update_reading(connection.data_peer)
+
+    def _update_reading(self, stream: _TCPStream) -> None:
+        """Read from a TCP connection only while none of its tunnels has a full backlog."""
+        stream.set_paused(
+            any(
+                len(connection.backlog) >= MAX_BACKLOG
+                for connection in self._connections.values()
+                if connection.data_peer is stream
+            )
+        )
+
     async def _forward_requests(self) -> None:
         """
         Send the L_Data.req frames of the tunnels through the interface. Worker task.
 
-        The L_Data.con goes back to the tunnel that sent the frame - a negative one
-        when the interface couldn't send it; a frame sent goes to the other tunnels
-        and to `xknx` as L_Data.ind.
+        The tunnels take turns, one frame each. The L_Data.con goes back to the
+        tunnel that sent the frame - a negative one when the interface couldn't
+        send it; a frame sent goes to the other tunnels and to `xknx` as
+        L_Data.ind.
         """
         while True:
-            connection, frame = await self._send_queue.get()
+            while not self._ready:
+                self._work.clear()
+                await self._work.wait()
+            connection = self._ready.popleft()
             if (
-                self._connections.get(connection.communication_channel)
+                not connection.backlog
+                or self._connections.get(connection.communication_channel)
                 is not connection
             ):
                 continue
-            tunnel_source = frame.source
-            if (mapped := self._map_outgoing(connection, frame)) is None:
-                logger.debug(
-                    "KNXnet/IP server: %s is connected to another tunnel",
-                    frame.destination,
-                )
-                self._send_cemi(
-                    connection,
-                    frame.with_code(CEMIMessageCode.L_DATA_CON, confirm_error=True).raw,
-                )
-                continue
-            try:
-                raw_confirmation = await self.xknx.cemi_handler.send_cemi_frame(
-                    mapped.cemi_frame()
-                )
-            except (CommunicationError, ConversionError) as err:
-                logger.debug("KNXnet/IP server could not send %s: %s", frame, err)
-                raw_confirmation = frame.with_code(
-                    CEMIMessageCode.L_DATA_CON, confirm_error=True
-                ).raw
-            except Exception:  # pylint: disable=broad-exception-caught
-                logger.exception("KNXnet/IP server could not send %s", frame)
-                raw_confirmation = frame.with_code(
-                    CEMIMessageCode.L_DATA_CON, confirm_error=True
-                ).raw
-            if (
-                mapped is not frame
-                and (sent := LDataFrame.parse(raw_confirmation)) is not None
-            ):
-                # the tunnel sees its own address in its confirmation
-                raw_confirmation = sent.with_source(tunnel_source).raw
-            if self._connections.get(connection.communication_channel) is connection:
-                self._send_cemi(connection, raw_confirmation)
-            confirmation = LDataFrame.parse(raw_confirmation)
-            if confirmation is None or confirmation.confirm_error:
-                continue
-            indication = confirmation.with_code(CEMIMessageCode.L_DATA_IND)
-            self._indicate(indication, exclude=connection)
-            self._indicate_locally(indication)
+            frame = connection.backlog.popleft()
+            if connection.backlog:
+                self._ready.append(connection)
+            if isinstance(connection.data_peer, _TCPStream):
+                self._update_reading(connection.data_peer)
+            await self._forward(connection, frame)
+
+    async def _forward(self, connection: ServerConnection, frame: LDataFrame) -> None:
+        """Send one L_Data.req of a tunnel through the interface and pass its L_Data.con on."""
+        tunnel_source = frame.source
+        if (mapped := self._map_outgoing(connection, frame)) is None:
+            logger.debug(
+                "KNXnet/IP server: %s is connected to another tunnel",
+                frame.destination,
+            )
+            self._confirm_negatively(connection, frame)
+            return
+        try:
+            raw_confirmation = await self.xknx.cemi_handler.send_cemi_frame(
+                mapped.cemi_frame()
+            )
+        except (CommunicationError, ConversionError) as err:
+            logger.debug("KNXnet/IP server could not send %s: %s", frame, err)
+            raw_confirmation = frame.with_code(
+                CEMIMessageCode.L_DATA_CON, confirm_error=True
+            ).raw
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.exception("KNXnet/IP server could not send %s", frame)
+            raw_confirmation = frame.with_code(
+                CEMIMessageCode.L_DATA_CON, confirm_error=True
+            ).raw
+        if (
+            mapped is not frame
+            and (sent := LDataFrame.parse(raw_confirmation)) is not None
+        ):
+            # the tunnel sees its own address in its confirmation
+            raw_confirmation = sent.with_source(tunnel_source).raw
+        if self._connections.get(connection.communication_channel) is connection:
+            self._send_cemi(connection, raw_confirmation)
+        confirmation = LDataFrame.parse(raw_confirmation)
+        if confirmation is None or confirmation.confirm_error:
+            return
+        indication = confirmation.with_code(CEMIMessageCode.L_DATA_IND)
+        self._indicate(indication, exclude=connection)
+        self._indicate_locally(indication)
 
     def _map_outgoing(
         self, connection: ServerConnection, frame: LDataFrame
@@ -1342,12 +1576,12 @@ class KNXIPTunnellingServer:
         ):
             return frame
         now = asyncio.get_running_loop().time()
+        self._expire_partners(now)
         if (entry := self._partners.get(destination)) is not None:
-            owner, last_frame = entry
+            owner, _ = entry
             if (
                 owner is not connection
                 and self._connections.get(owner.communication_channel) is owner
-                and now - last_frame < POINT_TO_POINT_TIMEOUT
             ):
                 return None
         if frame.tpci == _T_DISCONNECT:
@@ -1356,23 +1590,34 @@ class KNXIPTunnellingServer:
             self._partners[destination] = (connection, now)
         return frame.with_source(own_address)
 
+    def _expire_partners(self, now: float) -> None:
+        """Forget the mapped point-to-point partners without a frame for POINT_TO_POINT_TIMEOUT."""
+        for partner, (_, last_frame) in list(self._partners.items()):
+            if now - last_frame >= POINT_TO_POINT_TIMEOUT:
+                del self._partners[partner]
+
     def _maps_point_to_point(self) -> bool:
         """Return whether point-to-point frames of the tunnels are mapped to the interface's address."""
-        if self.map_point_to_point is not None:
-            return self.map_point_to_point
-        return self.xknx.connection_manager.connection_type not in (
-            XknxConnectionType.ROUTING,
-            XknxConnectionType.ROUTING_SECURE,
+        return self.map_point_to_point and (
+            self.xknx.connection_manager.connection_type
+            not in (
+                XknxConnectionType.ROUTING,
+                XknxConnectionType.ROUTING_SECURE,
+            )
         )
 
     def _partner_frame_received(self, frame: LDataFrame) -> bool:
         """Pass a frame of a mapped point-to-point partner to its tunnel only; whether it was one."""
         source = frame.source
         if (
-            not isinstance(frame.destination, IndividualAddress)
+            not self._partners
+            or not isinstance(frame.destination, IndividualAddress)
             or frame.destination != self._own_address()
-            or (entry := self._partners.get(source)) is None
         ):
+            return False
+        now = asyncio.get_running_loop().time()
+        self._expire_partners(now)
+        if (entry := self._partners.get(source)) is None:
             return False
         connection, _ = entry
         if self._connections.get(connection.communication_channel) is not connection:
@@ -1382,7 +1627,7 @@ class KNXIPTunnellingServer:
         if frame.tpci == _T_DISCONNECT:
             del self._partners[source]
         else:
-            self._partners[source] = (connection, asyncio.get_running_loop().time())
+            self._partners[source] = (connection, now)
         self._send_cemi(
             connection, frame.with_destination(connection.individual_address).raw
         )
@@ -1470,12 +1715,14 @@ class KNXIPTunnellingServer:
         ):
             return
         feature = request.feature_type
+        # a received frame has a known Interface Feature
+        assert isinstance(feature, TunnellingFeatureType)
         address_before = connection.individual_address
         if isinstance(request, TunnellingFeatureSet):
             return_code, data = self._set_feature(connection, feature, request.data)
         else:
             # every Interface Feature xknx parses is supported - an unknown one
-            # can't be parsed and is ignored without acknowledgement (§3.5)
+            # can't be parsed: see _unknown_feature_received()
             return_code = ReturnCode.E_SUCCESS
             data = self._feature_value(connection, feature)
         channel = connection.communication_channel
@@ -1500,11 +1747,11 @@ class KNXIPTunnellingServer:
         if feature is TunnellingFeatureType.SUPPORTED_EMI_TYPE:
             return _SUPPORTED_EMI_TYPE_CEMI.to_bytes(2, "big")
         if feature is TunnellingFeatureType.DEVICE_DESCRIPTOR_TYPE_0:
-            return self.device_descriptor.to_bytes(2, "big")
+            return self.device_information.device_descriptor.to_bytes(2, "big")
         if feature is TunnellingFeatureType.BUS_CONNECTION_STATUS:
             return bytes((self._bus_is_connected(),))
         if feature is TunnellingFeatureType.MANUFACTURER_CODE:
-            return self.manufacturer_code.to_bytes(2, "big")
+            return self.device_information.manufacturer_code.to_bytes(2, "big")
         if feature is TunnellingFeatureType.ACTIVE_EMI_TYPE:
             return bytes((_ACTIVE_EMI_TYPE_CEMI,))
         if feature is TunnellingFeatureType.INTERFACE_INDIVIDUAL_ADDRESS:
@@ -1525,7 +1772,8 @@ class KNXIPTunnellingServer:
         Enable can be set; a value of wrong size is E_DATA_TYPE_CONFLICT, an
         invalid one E_DATA_VOID - KNX v01.07.01 - Tunnelling 03.08.04 - §3.3. A
         new individual address must not be used in the server: one of the tunnel
-        addresses or the server's own is E_DATA_VOID (§3.6.7).
+        addresses, the server's own or one another tunnel uses is E_DATA_VOID
+        (§3.6.7). The tunnel keeps its slot.
         """
         size = _FEATURE_SIZES[feature]
         if feature not in (
@@ -1553,7 +1801,10 @@ class KNXIPTunnellingServer:
             not address.raw
             or address in self.individual_addresses
             or address == self._own_address()
-            or address in self._used_addresses()
+            or any(
+                other.individual_address == address
+                for other in self._connections.values()
+            )
         ):
             return ReturnCode.E_DATA_VOID, value
         connection.individual_address = address
@@ -1611,8 +1862,8 @@ class KNXIPTunnellingServer:
         """
         Acknowledge and answer a DEVICE_CONFIGURATION_REQUEST - KNX v01.07.03 - Device Management 03.08.03 - §4.2.6.
 
-        M_PropRead.req and M_PropWrite.req are answered; M_Reset.req and the
-        function property services are acknowledged only.
+        M_PropRead.req, M_PropWrite.req and the function property services are
+        answered; M_Reset.req is acknowledged only.
         """
         connection = self._connection(request.communication_channel_id, source)
         if connection is None or connection.is_tunnel:
@@ -1650,13 +1901,13 @@ class KNXIPTunnellingServer:
                         self._serial_number
                     ],
                     ResourceGenericPropertyId.PID_MANUFACTURER_ID.value: [
-                        self.manufacturer_code.to_bytes(2, "big")
+                        self.device_information.manufacturer_code.to_bytes(2, "big")
                     ],
                     ResourceDevicePropertyId.PID_MAX_APDU_LENGTH.value: [
                         self._max_apdu_length().to_bytes(2, "big")
                     ],
                     ResourceDevicePropertyId.PID_DEVICE_DESCRIPTOR.value: [
-                        self.device_descriptor.to_bytes(2, "big")
+                        self.device_information.device_descriptor.to_bytes(2, "big")
                     ],
                 }
                 return device_properties.get(property_id)
@@ -1674,15 +1925,38 @@ class KNXIPTunnellingServer:
                     ResourceKNXNETIPPropertyId.PID_ADDITIONAL_INDIVIDUAL_ADDRESSES.value: [
                         address.to_knx() for address in self.individual_addresses
                     ],
+                    # the host's IP configuration isn't the server's: it reports
+                    # the address it is reached at, assigned manually, and no
+                    # subnet mask and default gateway
+                    ResourceKNXNETIPPropertyId.PID_IP_ASSIGNMENT_METHOD.value: [
+                        bytes((_IP_ASSIGNMENT_MANUALLY,))
+                    ],
                     ResourceKNXNETIPPropertyId.PID_CURRENT_IP_ADDRESS.value: [
                         socket.inet_aton(connection.local_ip)
                     ],
+                    ResourceKNXNETIPPropertyId.PID_CURRENT_SUBNET_MASK.value: [
+                        bytes(4)
+                    ],
+                    ResourceKNXNETIPPropertyId.PID_CURRENT_DEFAULT_GATEWAY.value: [
+                        bytes(4)
+                    ],
+                    ResourceKNXNETIPPropertyId.PID_IP_ADDRESS.value: [
+                        socket.inet_aton(connection.local_ip)
+                    ],
+                    ResourceKNXNETIPPropertyId.PID_SUBNET_MASK.value: [bytes(4)],
+                    ResourceKNXNETIPPropertyId.PID_DEFAULT_GATEWAY.value: [bytes(4)],
                     ResourceKNXNETIPPropertyId.PID_MAC_ADDRESS.value: [
                         self._mac_address
                     ],
                     ResourceKNXNETIPPropertyId.PID_SYSTEM_SETUP_MULTICAST_ADDRESS.value: [
                         socket.inet_aton(DEFAULT_MCAST_GRP)
                     ],
+                    # no KNXnet/IP Routing: 0.0.0.0 as in the Device information DIB
+                    # - KNX v01.06.02 - Core 03.08.02 - §7.5.4.2
+                    ResourceKNXNETIPPropertyId.PID_ROUTING_MULTICAST_ADDRESS.value: [
+                        bytes(4)
+                    ],
+                    ResourceKNXNETIPPropertyId.PID_TTL.value: [bytes((_DEFAULT_TTL,))],
                     ResourceKNXNETIPPropertyId.PID_KNXNETIP_DEVICE_CAPABILITIES.value: [
                         _DEVICE_CAPABILITIES.to_bytes(2, "big")
                     ],
@@ -1724,27 +1998,46 @@ class KNXIPTunnellingServer:
 
     def _own_address(self) -> IndividualAddress:
         """Return the server's own individual address."""
-        return self.individual_address or self.xknx.current_address
+        return self._individual_address or self.xknx.current_address
 
     def _medium(self) -> KNXMedium:
         """Return the KNX medium - configured, reported by a KNX USB interface, or TP1."""
-        if self.medium is not None:
-            return self.medium
-        if (info := self.xknx.knxip_interface.usb_interface_info()) is not None:
+        if self.device_information.medium is not None:
+            return self.device_information.medium
+        if (
+            info := self.xknx.knxip_interface.usb_interface_info()
+        ) is not None and info.medium is not None:
             return info.medium
         return KNXMedium.TP1
 
     def _max_apdu_length(self) -> int:
         """Return the maximum APDU length - configured, reported by a KNX USB interface, or 15."""
-        if self.max_apdu_length is not None:
-            return self.max_apdu_length
+        if self.device_information.max_apdu_length is not None:
+            return self.device_information.max_apdu_length
         if (info := self.xknx.knxip_interface.usb_interface_info()) is not None:
             return info.max_apdu_length
         return DEFAULT_MAX_APDU_LENGTH
 
-    def _refuse_unparsable_connect_request(
-        self, data: bytes, address: tuple[str, int]
-    ) -> None:
+    ####################
+    #
+    # UNPARSABLE FRAMES
+    #
+    ####################
+
+    def unparsable_frame_received(self, data: bytes, source: Peer) -> None:
+        """Answer the frames xknx can't parse but the server has to answer."""
+        if len(data) < KNXIPHeader.HEADERLENGTH:
+            return
+        service = int.from_bytes(data[2:4], "big")
+        if service == KNXIPServiceType.CONNECT_REQUEST.value:
+            self._refuse_unparsable_connect_request(data, source)
+        elif service in (
+            KNXIPServiceType.TUNNELLING_FEATURE_GET.value,
+            KNXIPServiceType.TUNNELLING_FEATURE_SET.value,
+        ):
+            self._unknown_feature_received(data[KNXIPHeader.HEADERLENGTH :], source)
+
+    def _refuse_unparsable_connect_request(self, data: bytes, source: Peer) -> None:
         """
         Refuse a CONNECT_REQUEST of a connection type or tunnelling layer xknx doesn't know.
 
@@ -1754,20 +2047,64 @@ class KNXIPTunnellingServer:
         """
         header_end = KNXIPHeader.HEADERLENGTH
         cri = header_end + 2 * HPAI.LENGTH
-        if len(data) < cri + 2 or data[
-            2:4
-        ] != KNXIPServiceType.CONNECT_REQUEST.value.to_bytes(2, "big"):
+        if len(data) < cri + 2:
             return
         control_endpoint = HPAI()
         try:
             control_endpoint.from_knx(data[header_end : header_end + HPAI.LENGTH])
         except CouldNotParseKNXIP:
             return
-        if (peer := self._resolve(control_endpoint, _UDPPeer(self, address))) is None:
+        if (peer := self._resolve(control_endpoint, source)) is None:
             return
         status_code = (
             ErrorCode.E_TUNNELLING_LAYER
             if data[cri + 1] == ConnectRequestType.TUNNEL_CONNECTION.value
             else ErrorCode.E_CONNECTION_TYPE
         )
-        peer.send(_refusal(status_code, ConnectRequestType.TUNNEL_CONNECTION))
+        peer.send(_refusal(status_code))
+
+    def _unknown_feature_received(self, body: bytes, source: Peer) -> None:
+        """
+        Answer a TUNNELLING_FEATURE_GET or _SET of an Interface Feature xknx doesn't know.
+
+        It is acknowledged and answered with E_ADDRESS_VOID without Feature Value
+        - KNX v01.07.01 - Tunnelling 03.08.04 - §3.1, §3.5.
+        """
+        if len(body) < 6 or body[0] != 4:
+            return
+        try:
+            TunnellingFeatureType(body[4])
+        except ValueError:
+            pass
+        else:
+            # a known Interface Feature in a malformed frame
+            return
+        channel, sequence_counter, feature_id = body[1], body[2], body[4]
+        connection = self._connection(channel, source)
+        if connection is None or not connection.is_tunnel:
+            return
+        if not self._sequenced(
+            connection,
+            sequence_counter,
+            lambda: TunnellingAck(
+                communication_channel_id=channel, sequence_counter=sequence_counter
+            ),
+        ):
+            return
+        connection.send_request(
+            lambda sequence_counter: TunnellingFeatureResponse(
+                communication_channel_id=channel,
+                sequence_counter=sequence_counter,
+                feature_type=feature_id,
+                return_code=ReturnCode.E_ADDRESS_VOID,
+            )
+        )
+
+
+def _forwarder_done(task: asyncio.Task[None]) -> None:
+    """Log why the forwarder of a server stopped unless it was cancelled. Callback."""
+    if not task.cancelled() and (exception := task.exception()) is not None:
+        logger.error(
+            "KNXnet/IP server forwarder stopped: tunnels can't send any more",
+            exc_info=exception,
+        )

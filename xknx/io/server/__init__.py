@@ -6,9 +6,10 @@ of an XKNX instance, e.g. a KNX USB interface as a KNXnet/IP interface.
 """
 
 from .connection import TunnelInfo
-from .tunnelling_server import KNXIPTunnellingServer
+from .tunnelling_server import KNXIPTunnellingServer, ServerDeviceInformation
 
 __all__ = [
     "KNXIPTunnellingServer",
+    "ServerDeviceInformation",
     "TunnelInfo",
 ]

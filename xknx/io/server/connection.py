@@ -12,10 +12,11 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import asyncio
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 import logging
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from xknx.io.const import (
     DEVICE_CONFIGURATION_REQUEST_REPETITIONS,
@@ -32,6 +33,9 @@ from xknx.knxip import (
 )
 from xknx.telegram import IndividualAddress
 
+if TYPE_CHECKING:
+    from .raw_cemi import LDataFrame
+
 logger = logging.getLogger("xknx.log")
 
 # A TUNNELLING_REQUEST is repeated once when it isn't acknowledged within one
@@ -39,6 +43,8 @@ logger = logging.getLogger("xknx.log")
 # §2.6.1. The Tunnelling Feature services follow the same rules (§3.1).
 TUNNELLING_REQUEST_TIMEOUT: Final = 1.0
 TUNNELLING_REQUEST_REPETITIONS: Final = 1
+# requests of the server waiting to be sent to a client; more are dropped
+MAX_OUTGOING: Final = 256
 
 
 class Peer(ABC):
@@ -77,6 +83,7 @@ class ServerConnection:
         "_outgoing",
         "_pending_ack",
         "_sender",
+        "backlog",
         "communication_channel",
         "connection_type",
         "control_peer",
@@ -87,6 +94,7 @@ class ServerConnection:
         "local_ip",
         "sequence_in",
         "sequence_out",
+        "slot",
     )
 
     def __init__(
@@ -106,6 +114,9 @@ class ServerConnection:
 
         `on_failure` is called when the heartbeat times out or a request of the
         server stays unacknowledged; it shall terminate the connection.
+        `individual_address` is the tunnelling address assigned to the tunnel: it
+        stays the tunnel's slot for the lifetime of the connection, also when
+        the tunnel sets another `individual_address`.
         """
         self.communication_channel = communication_channel
         self.connection_type = connection_type
@@ -113,7 +124,10 @@ class ServerConnection:
         self.data_peer = data_peer
         self.local_ip = local_ip
         self.individual_address = individual_address
+        self.slot = individual_address
         self.layer = layer
+        # L_Data.req frames of the tunnel waiting for the interface
+        self.backlog: deque[LDataFrame] = deque()
         self.sequence_in = IncomingSequenceCounter()
         self.sequence_out = 0
         # Interface Feature 08 "Interface Feature Info service Enable" is disabled
@@ -122,7 +136,9 @@ class ServerConnection:
         self._heartbeat_timeout = heartbeat_timeout
         self._on_failure = on_failure
         self._heartbeat_handle: asyncio.TimerHandle | None = None
-        self._outgoing: asyncio.Queue[Callable[[int], KNXIPBody]] = asyncio.Queue()
+        self._outgoing: asyncio.Queue[Callable[[int], KNXIPBody]] = asyncio.Queue(
+            maxsize=MAX_OUTGOING
+        )
         self._pending_ack: tuple[int, asyncio.Future[ErrorCode]] | None = None
         self._sender: asyncio.Task[None] | None = None
 
@@ -178,8 +194,20 @@ class ServerConnection:
         self._on_failure(self)
 
     def send_request(self, body: Callable[[int], KNXIPBody]) -> None:
-        """Queue a request of the server; `body` builds it for a sequence counter."""
-        self._outgoing.put_nowait(body)
+        """
+        Queue a request of the server; `body` builds it for a sequence counter.
+
+        A request is dropped while MAX_OUTGOING requests wait for a client that
+        acknowledges slower than they come.
+        """
+        try:
+            self._outgoing.put_nowait(body)
+        except asyncio.QueueFull:
+            logger.debug(
+                "KNXnet/IP server: dropping a request for channel %s, %s are waiting",
+                self.communication_channel,
+                MAX_OUTGOING,
+            )
 
     def ack_received(self, sequence_counter: int, status_code: ErrorCode) -> None:
         """Resolve the request waiting for this TUNNELLING_ACK or DEVICE_CONFIGURATION_ACK."""

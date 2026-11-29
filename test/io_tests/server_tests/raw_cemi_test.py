@@ -64,6 +64,14 @@ class TestLDataFrame:
             bytes.fromhex("fc00"),
             bytes.fromhex("2900bce0110a0a03"),
             bytes.fromhex("2905bce0110a0a030100"),
+            # no TPCI
+            bytes.fromhex("2900bce0110a0a0300"),
+            # the length octet counts more octets than follow (truncated) ...
+            bytes.fromhex("1100bce0110a0a03020081"),
+            # ... or fewer (over-long)
+            bytes.fromhex("1100bce0110a0a0301008100"),
+            # found by the fuzzing of a tunnel
+            bytes.fromhex("11006b30f90ec7dd01e4887534a2"),
         ],
     )
     def test_invalid(self, raw: bytes) -> None:
@@ -71,6 +79,24 @@ class TestLDataFrame:
         assert LDataFrame.parse(raw) is None
         with pytest.raises(CouldNotParseCEMI):
             LDataFrame(raw)
+
+    def test_length(self) -> None:
+        """Test the length octet."""
+        assert LDataFrame(RAW).length == 1
+        assert LDataFrame(RAW).tpci == 0x00
+
+    def test_rf_length_void(self) -> None:
+        """Test the length octet of a frame with RF medium information is not checked."""
+        raw = bytes.fromhex("290a 0208 0200 112233445566 b0e0 110a 0a03 00 0081")
+        assert LDataFrame(raw).destination == GroupAddress("1/2/3")
+        # other additional information doesn't make it void
+        assert (
+            LDataFrame.parse(bytes.fromhex("2902 0300 bce0 110a 0a03 00 0081")) is None
+        )
+        # nor malformed additional information
+        assert (
+            LDataFrame.parse(bytes.fromhex("2902 0305 bce0 110a 0a03 00 0081")) is None
+        )
 
 
 class TestProperties:
