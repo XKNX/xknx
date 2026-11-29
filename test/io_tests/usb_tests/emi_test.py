@@ -1,7 +1,5 @@
 """Tests for KNX USB interfaces with EMI1 or EMI2 instead of cEMI."""
 
-import asyncio
-from collections.abc import Callable
 import logging
 from pathlib import Path
 from unittest.mock import Mock
@@ -19,7 +17,7 @@ from xknx.secure.keyring import sync_load_keyring
 from xknx.telegram import GroupAddress, IndividualAddress, Telegram
 from xknx.telegram.apci import GroupValueWrite
 
-from .conftest import FakeHIDModule, FakeInterface, make_emi_interface
+from .conftest import FakeHIDModule, FakeInterface, make_emi_interface, until
 
 GROUP_WRITE = CEMIFrame(
     code=CEMIMessageCode.L_DATA_REQ,
@@ -34,13 +32,6 @@ GROUP_WRITE = CEMIFrame(
 USB_KEYRING = (
     Path(__file__).parents[2] / "secure_tests" / "resources" / "DataSecure_usb.knxkeys"
 )
-
-
-async def _until(condition: Callable[[], bool], timeout: float = 2.0) -> None:
-    """Wait for something done by the reader thread - it can't set an asyncio.Event."""
-    async with asyncio.timeout(timeout):
-        while not condition():  # noqa: ASYNC110
-            await asyncio.sleep(0.01)
 
 
 @pytest.fixture(autouse=True)
@@ -91,7 +82,7 @@ class TestEMI2:
         await tunnel.send_cemi(GROUP_WRITE)
         # priority low, source left to the interface, AT group, hop count 6, length 1
         assert interface.written_cemi()[-1] == bytes.fromhex("110c00000c00e10081")
-        await _until(lambda: received.call_count == 1)
+        await until(lambda: received.call_count == 1)
         # the "x" bits of the control field dropped, the interface's own address
         # as source of the confirmation
         assert received.call_args.args[0] == bytes.fromhex("2e009ce011050c00010081")
@@ -99,7 +90,7 @@ class TestEMI2:
         # a message that isn't converted, then an indication from the bus
         interface.send_emi(EMIID.EMI2, bytes.fromhex("5500"))
         interface.send_emi(EMIID.EMI2, bytes.fromhex("29bc102f0012e1008034"))
-        await _until(lambda: received.call_count == 2)
+        await until(lambda: received.call_count == 2)
         assert received.call_args.args[0] == bytes.fromhex("2900bce0102f001201008034")
 
         await tunnel.disconnect()
@@ -117,7 +108,7 @@ class TestEMI2:
         assert _tunnelled(interface)[:2] == ["ac010060", "a990183456780a"]
         assert interface.pei_switch == bytes.fromhex("90183456780a")
         interface.send_emi(EMIID.EMI2, bytes.fromhex("2b03d70abc102f0016e300800d4347"))
-        await _until(lambda: received.call_count == 1)
+        await until(lambda: received.call_count == 1)
         assert received.call_args.args[0] == bytes.fromhex(
             "2b070301030402d70abc102f0016e300800d4347"
         )
@@ -200,10 +191,10 @@ class TestEMI1:
         assert tunnel.info.individual_address == IndividualAddress("1.1.5")
 
         await tunnel.send_cemi(GROUP_WRITE)
-        await _until(lambda: received.call_count == 1)
+        await until(lambda: received.call_count == 1)
         assert received.call_args.args[0] == bytes.fromhex("2e009ce011050c00010081")
         interface.send_emi(EMIID.EMI1, bytes.fromhex("49bc102f0012e1008034"))
-        await _until(lambda: received.call_count == 2)
+        await until(lambda: received.call_count == 2)
         assert received.call_args.args[0][0] == 0x29
 
         await tunnel.disconnect()
@@ -219,7 +210,7 @@ class TestEMI1:
         await tunnel.connect()
         assert interface.memory[0x0060] == b"\x90"
         interface.send_emi(EMIID.EMI1, bytes.fromhex("4903d70acc"))
-        await _until(lambda: received.call_count == 1)
+        await until(lambda: received.call_count == 1)
         assert received.call_args.args[0] == bytes.fromhex("2b070301030402d70acc")
         await tunnel.disconnect()
         assert interface.memory[0x0060] == b"\x1e"
@@ -307,20 +298,20 @@ class TestEMI1:
         assert xknx.current_address == IndividualAddress(0)
         # a group telegram tells nothing about it
         interface.send_emi(EMIID.EMI1, bytes.fromhex("49bc11140a01e10081"))
-        await _until(lambda: received.call_count == 1)
+        await until(lambda: received.call_count == 1)
         assert tunnel.info is not None
         assert tunnel.info.individual_address is None
         # the T_ACK of 1.1.20 to the interface's address, taken before it is passed on
         with caplog.at_level(logging.INFO, logger="xknx.log"):
             interface.send_emi(EMIID.EMI1, bytes.fromhex("49b0111411fa60c2"))
-            await _until(lambda: received.call_count == 2)
+            await until(lambda: received.call_count == 2)
         assert addresses == [IndividualAddress(0), IndividualAddress("1.1.250")]
         assert received.call_args.args[0] == bytes.fromhex("2900b060111411fa00c2")
         assert tunnel.info.individual_address == IndividualAddress("1.1.250")
         assert "sends with the individual address 1.1.250" in caplog.text
         # only the first one
         interface.send_emi(EMIID.EMI1, bytes.fromhex("49b0111411fb60c2"))
-        await _until(lambda: received.call_count == 3)
+        await until(lambda: received.call_count == 3)
         assert xknx.current_address == IndividualAddress("1.1.250")
         await tunnel.disconnect()
 
@@ -332,7 +323,7 @@ class TestEMI1:
         tunnel = _tunnel(received)
         await tunnel.connect()
         interface.send_emi(EMIID.EMI1, bytes.fromhex("49b0111411fa60c2"))
-        await _until(lambda: received.call_count == 1)
+        await until(lambda: received.call_count == 1)
         assert tunnel.xknx.current_address == IndividualAddress("1.1.5")
         await tunnel.disconnect()
 
@@ -347,7 +338,7 @@ class TestEMI1:
         tunnel = _tunnel(received, busmonitor=True)
         await tunnel.connect()
         interface.send_emi(EMIID.EMI1, bytes.fromhex("49b0111411fa60c2"))
-        await _until(lambda: received.call_count == 1)
+        await until(lambda: received.call_count == 1)
         assert tunnel.info is not None
         assert tunnel.info.individual_address is None
         assert tunnel.xknx.current_address == IndividualAddress(0)
