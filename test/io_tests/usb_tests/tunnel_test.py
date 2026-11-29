@@ -1,7 +1,7 @@
 """Tests for tunnelling over KNX USB interfaces."""
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import importlib.abc
 from importlib.machinery import ModuleSpec
 import importlib.util
@@ -1242,7 +1242,7 @@ class TestWriteIndividualAddress:
         interface.refused_writes[(0, 58)] = 0x04
         interface.written.clear()
         interface.reset()
-        await _until(
+        await until(
             lambda: len(self.property_writes(interface)) >= 3 and tunnel._established
         )
         await asyncio.sleep(0.05)
