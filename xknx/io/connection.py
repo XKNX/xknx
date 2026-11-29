@@ -6,6 +6,7 @@ from enum import Enum, auto
 import os
 from typing import Any
 
+from xknx.cemi.rf import check_rf_domain_address
 from xknx.secure import Keyring
 from xknx.telegram.address import IndividualAddress, IndividualAddressableType
 
@@ -112,8 +113,9 @@ class USBConfig:
     * product_id: USB product id of the interface.
     * serial_number: USB serial number, to pick one of several interfaces.
     * path: hidapi device path of the interface.
-    * rf_domain_address: 6 octets. A KNX RF interface gets this Domain Address on
-        connect when it has another one; ignored for other interfaces.
+    * rf_domain_address: 6 octets, not the void 000000000000h. A KNX RF interface
+        gets this Domain Address on connect when it has another one; ignored for
+        other interfaces.
     """
 
     def __init__(
@@ -126,8 +128,8 @@ class USBConfig:
         rf_domain_address: bytes | None = None,
     ) -> None:
         """Initialize USBConfig class."""
-        if rf_domain_address is not None and len(rf_domain_address) != 6:
-            raise ValueError("An RF Domain Address has 6 octets")
+        if rf_domain_address is not None:
+            rf_domain_address = check_rf_domain_address(rf_domain_address)
         self.vendor_id = vendor_id
         self.product_id = product_id
         self.serial_number = serial_number

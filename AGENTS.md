@@ -65,6 +65,8 @@ if they aren't already established elsewhere in the codebase.
 | v01.04.02 | External Message Interface | 03.06.03 |
 | v02.01.01 | Configuration Procedures | 03.05.03 |
 | v03 | USB TL for Secure devices | AN203 |
+| v02.02.01 | Profiles | 06 |
+| v06 | RF Multi S-Mode device Profiles | AN186 |
 
 Note that Management Procedures and Application Layer are two different
 documents, cited side by side in places, that carry *different* versions

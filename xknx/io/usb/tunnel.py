@@ -33,7 +33,9 @@ from xknx.cemi import (
     CEMIMPropReadResponse,
     CEMIMPropWriteRequest,
     CEMIMPropWriteResponse,
+    RFMediumInfo,
 )
+from xknx.cemi.rf import check_rf_domain_address
 from xknx.core import XknxConnectionState, XknxConnectionType
 from xknx.exceptions import (
     CommunicationError,
@@ -74,7 +76,7 @@ from .hid_device import (
     USBDeviceInfo,
     find_usb_interfaces,
 )
-from .rf import medium_of_mask_version, with_rf_medium_info
+from .rf import medium_of_mask_version, medium_of_medium_type
 
 if TYPE_CHECKING:
     from xknx.xknx import XKNX
@@ -101,6 +103,14 @@ _MANAGEMENT_RESPONSES = {
     CEMIMessageCode.M_PROP_WRITE_REQ: CEMIMessageCode.M_PROP_WRITE_CON,
 }
 _CONNECTION_CLOSED = "USB connection closed"
+# where the Domain Address of an RF interface is, in the order it is looked up
+_RF_DOMAIN_ADDRESS_PROPERTIES = (
+    (
+        ResourceObjectType.OBJECT_RF_MEDIUM_OBJECT,
+        ResourceRFMediumPropertyId.PID_RF_DOMAIN_ADDRESS,
+    ),
+    (ResourceObjectType.OBJECT_DEVICE, ResourceDevicePropertyId.PID_RF_DOMAIN_ADDRESS),
+)
 
 # (message code, object type, object instance, property id)
 _PropertyKey = tuple[CEMIMessageCode, int, int, int]
@@ -160,9 +170,12 @@ class USBInterfaceInfo:
 
     `individual_address` is None when it could not be read. `max_apdu_length` is
     informational: xknx doesn't limit the telegrams it sends by it. `medium` is the
-    one of the mask version; an RF interface reports its `rf_domain_address`, None
-    when it could not be read, and `rf_multi` whether it operates as a KNX RF Multi
-    device (KNX v01.10.01 - Resources 03.05.01 - §4.15.3 PID_RF_MULTI_TYPE).
+    one of the mask version, for a cEMI interface without one the one of
+    PID_MEDIUM_TYPE (KNX v02.01.01 - Configuration Procedures 03.05.03 - §3.13.2.1);
+    None when it is unknown, and the interface is then used like a non-RF one. An
+    RF interface reports its `rf_domain_address`, None when it could not be read,
+    and `rf_multi` whether it operates as a KNX RF Multi device (KNX v01.10.01 -
+    Resources 03.05.01 - §4.15.3 PID_RF_MULTI_TYPE).
     """
 
     device: USBDeviceInfo
@@ -174,7 +187,7 @@ class USBInterfaceInfo:
     mask_version: int | None = None
     # the EMI format used with the interface
     emi_type: EMIID = EMIID.CEMI
-    medium: KNXMedium = KNXMedium.TP1
+    medium: KNXMedium | None = None
     rf_domain_address: bytes | None = None
     rf_multi: bool = False
 
@@ -192,8 +205,7 @@ class USBTunnel(Interface):
 
     Through a KNX RF interface every L_Data.req gets void RF medium information,
     so the interface sends it with its own Domain Address and frame number (see
-    `xknx.io.usb.rf`); `xknx.io.usb.rf.rf_medium_info()` reads the one of a received
-    frame.
+    `xknx.io.usb.rf`).
     """
 
     __slots__ = (
@@ -212,6 +224,8 @@ class USBTunnel(Interface):
         "_properties",
         "_reconnect_on_loss",
         "_reconnect_task",
+        "_rf_domain_address_object",
+        "_rf_lock",
         "_send_lock",
         "_setup_task",
         "_source_mismatch_logged",
@@ -266,11 +280,12 @@ class USBTunnel(Interface):
         `keyring` is only used to warn, with Data Secure, when the interface's
         individual address is none of the keyring's interfaces.
 
-        With `rf_domain_address` (6 octets) the Domain Address of a KNX RF interface
-        is set to it on connect when the interface has another one (see
-        `_write_rf_domain_address()`). The change persists in the interface; when it
-        fails, the connect fails. Other interfaces have none; it is ignored for them.
-        `set_rf_domain_address()` sets it on the open connection.
+        With `rf_domain_address` (6 octets, not the void 000000000000h) the Domain
+        Address of a KNX RF interface is set to it on connect when the interface has
+        another one (see `_write_rf_domain_address()`). The change persists in the
+        interface; when it fails, the connect fails. Other interfaces have none; it
+        is ignored for them. `set_rf_domain_address()` sets it on the open
+        connection.
         """
         self.xknx = xknx
         self.busmonitor = busmonitor
@@ -282,7 +297,11 @@ class USBTunnel(Interface):
         self.auto_reconnect = auto_reconnect
         self.auto_reconnect_wait = auto_reconnect_wait
         self.keyring = keyring
-        self.rf_domain_address = rf_domain_address
+        self.rf_domain_address = (
+            check_rf_domain_address(rf_domain_address)
+            if rf_domain_address is not None
+            else None
+        )
         self.device_info: USBDeviceInfo | None = None
 
         self._assembler = ReportAssembler()
@@ -295,12 +314,16 @@ class USBTunnel(Interface):
         self._identify: _PendingRequests[None, int] = _PendingRequests()
         self._info: USBInterfaceInfo | None = None
         self._last_request_source: IndividualAddress | None = None
-        self._medium = KNXMedium.TP1
+        self._medium: KNXMedium | None = None
         self._memory: _PendingRequests[int, bytes] = _PendingRequests()
         self._original_system_status: int | None = None
         self._properties: _PendingRequests[_PropertyKey, CEMIFrame] = _PendingRequests()
         self._reconnect_on_loss = False
         self._reconnect_task: asyncio.Task[None] | None = None
+        # the object the RF Domain Address was read from (None: not read)
+        self._rf_domain_address_object: ResourceObjectType | None = None
+        # one RF setting change at a time: requests of the same property share a key
+        self._rf_lock = asyncio.Lock()
         self._send_lock = asyncio.Lock()
         self._setup_task: asyncio.Task[None] | None = None
         self._source_mismatch_logged = False
@@ -421,32 +444,31 @@ class USBTunnel(Interface):
 
         rf_domain_address: bytes | None = None
         rf_multi = False
+        self._medium = medium_of_mask_version(mask_version)
+        self._rf_domain_address_object = None
         if self._emi is EMIID.CEMI:
             # KNX v02.01.01 - Configuration Procedures 03.05.03 - §3.13.2.2; an RF
             # interface only speaks cEMI (§3.13.2.1)
-            self._medium = medium_of_mask_version(mask_version)
+            if mask_version is None:
+                self._medium = await self._read_medium_type()
             await self._set_communication_mode()
             individual_address = await self._read_cemi_individual_address(mask_version)
             max_apdu_length = await self._read_max_apdu_length()
             if self._medium is KNXMedium.RF:
-                rf_domain_address = await self._read_rf_domain_address()
-                if (
-                    self.rf_domain_address is not None
-                    and rf_domain_address != self.rf_domain_address
-                ):
-                    await self._write_rf_domain_address(
-                        self.rf_domain_address, rf_domain_address
-                    )
-                    rf_domain_address = self.rf_domain_address
-                rf_multi = await self._read_rf_multi_type()
+                rf_domain_address, rf_multi = await self._set_up_rf()
         else:
-            self._medium = KNXMedium.TP1
             self._warn_emi_data_secure()
             await self._switch_emi_layer(
                 EMILayer.BUSMONITOR if self.busmonitor else EMILayer.DATA_LINK_LAYER
             )
             individual_address = await self._read_emi_individual_address(mask_version)
             max_apdu_length = emi.MAX_APDU_LENGTH
+        if self._medium is None:
+            logger.debug(
+                "The medium of KNX USB interface %s is unknown (mask version %s)",
+                self.device_info,
+                f"{mask_version:04x}" if mask_version is not None else "unknown",
+            )
         self._check_individual_address(individual_address)
         self.xknx.current_address = individual_address or IndividualAddress(0)
 
@@ -598,23 +620,48 @@ class USBTunnel(Interface):
         # a confirmation without data can't be parsed - it is no answer
         return IndividualAddress((subnet[0] << 8) | device[0])
 
+    async def _set_up_rf(self) -> tuple[bytes | None, bool]:
+        """Read the Domain Address of an RF interface, set it where it differs, and read the RF Multi type."""
+        async with self._rf_lock:
+            rf_domain_address = await self._read_rf_domain_address()
+            if (
+                self.rf_domain_address is not None
+                and rf_domain_address != self.rf_domain_address
+            ):
+                await self._write_rf_domain_address(
+                    self.rf_domain_address, rf_domain_address
+                )
+                rf_domain_address = self.rf_domain_address
+            return rf_domain_address, await self._read_rf_multi_type()
+
+    async def _read_medium_type(self) -> KNXMedium | None:
+        """
+        Read the medium of a cEMI interface without Device Feature 02; None when it is unknown.
+
+        PID_MEDIUM_TYPE of the cEMI Server Object - KNX v02.01.01 - Configuration
+        Procedures 03.05.03 - §3.13.2.1.
+        """
+        try:
+            data = await self._property_read(
+                ResourceObjectType.OBJECT_CEMI_SERVER,
+                ResourceCEMIServerPropertyId.PID_MEDIUM_TYPE,
+            )
+        except CommunicationError as ex:
+            logger.debug("Could not read the medium type of the interface: %s", ex)
+            return None
+        return medium_of_medium_type(data)
+
     async def _read_rf_domain_address(self) -> bytes | None:
         """
         Read the Domain Address of an RF interface; None when it can't be read.
 
-        It is in the RF Medium Object, and may be in the Device Object as well -
-        KNX v01.10.01 - Resources 03.05.01 - §4.15.8, §4.3.32.
+        It is in the RF Medium Object for mask 2311h, and may be in the Device Object
+        as well - KNX v01.10.01 - Resources 03.05.01 - §4.15.8; the older cEMI RF
+        profiles have it only in the Device Object - KNX v02.02.01 - Profiles 06 -
+        §A.3.2 note 83, §A.3.7 note 99. The object it is read from is the one it is
+        written to.
         """
-        for object_type, property_id in (
-            (
-                ResourceObjectType.OBJECT_RF_MEDIUM_OBJECT,
-                ResourceRFMediumPropertyId.PID_RF_DOMAIN_ADDRESS,
-            ),
-            (
-                ResourceObjectType.OBJECT_DEVICE,
-                ResourceDevicePropertyId.PID_RF_DOMAIN_ADDRESS,
-            ),
-        ):
+        for object_type, property_id in _RF_DOMAIN_ADDRESS_PROPERTIES:
             try:
                 data = await self._property_read(object_type, property_id)
             except CommunicationError as ex:
@@ -625,9 +672,18 @@ class USBTunnel(Interface):
                 )
                 continue
             if len(data) == 6:
+                self._rf_domain_address_object = object_type
                 return bytes(data)
         logger.warning("Could not read the RF Domain Address of the KNX USB interface")
         return None
+
+    def _check_rf_interface(self) -> USBInterfaceInfo:
+        """Return the info of the connected KNX RF interface; raise CommunicationError without one."""
+        if not self._established or self._info is None:
+            raise CommunicationError("KNX USB interface not connected")
+        if self._emi is not EMIID.CEMI or self._medium is not KNXMedium.RF:
+            raise CommunicationError("KNX USB interface is no KNX RF interface")
+        return self._info
 
     async def set_rf_domain_address(self, rf_domain_address: bytes) -> None:
         """
@@ -636,72 +692,100 @@ class USBTunnel(Interface):
         It applies at once (see `_write_rf_domain_address()`), and becomes the
         tunnel's `rf_domain_address`, so a reconnect sets it again where the
         interface lost it. Nothing is written when the interface has it already.
-        Raise CommunicationError when no KNX RF interface is connected or it
-        refuses the address.
+        In an interface combined with an end device, the end device shares this
+        Domain Address and changes with it - KNX v02.01.01 - Configuration
+        Procedures 03.05.03 - §3.13.4.2. Raise ValueError for a value that is not 6
+        octets or is the void 000000000000h, CommunicationError when no KNX RF
+        interface is connected or it refuses the address. Calls run one after the
+        other.
         """
-        if len(rf_domain_address) != 6:
-            raise ValueError("An RF Domain Address has 6 octets")
-        if not self._established or self._info is None:
-            raise CommunicationError("KNX USB interface not connected")
-        if self._medium is not KNXMedium.RF:
-            raise CommunicationError("KNX USB interface is no KNX RF interface")
-        current = self._info.rf_domain_address
-        if current != rf_domain_address:
-            await self._write_rf_domain_address(rf_domain_address, current)
-            self._info = replace(self._info, rf_domain_address=rf_domain_address)
-        self.rf_domain_address = rf_domain_address
+        rf_domain_address = check_rf_domain_address(rf_domain_address)
+        async with self._rf_lock:
+            current = self._check_rf_interface().rf_domain_address
+            if current != rf_domain_address:
+                await self._write_rf_domain_address(rf_domain_address, current)
+                if self._info is not None:
+                    self._info = replace(
+                        self._info, rf_domain_address=rf_domain_address
+                    )
+            self.rf_domain_address = rf_domain_address
 
     async def set_rf_multi_type(self, rf_multi: bool) -> None:
         """
         Set whether the connected KNX RF interface operates as a KNX RF Multi device.
 
         M_PropWrite of PID_RF_MULTI_TYPE in the RF Medium Object - KNX v01.10.01 -
-        Resources 03.05.01 - §4.15.3.2, on the open connection. Raise
-        CommunicationError when no KNX RF interface is connected or it refuses it.
+        Resources 03.05.01 - §4.15.3.2, on the open connection. It is only to be
+        changed while the interface is in its ex-factory state (§4.15.3.2): in an
+        interface combined with an end device, links made in one type would be
+        mixed with links of the other. An interface that doesn't support the type
+        keeps its own (KNX v06 - RF Multi S-Mode device Profiles AN186 - §2.3.1.1),
+        so the value is read back and is the `rf_multi` reported. A reconnect doesn't
+        write it again: it reads what the interface has.
+
+        Raise CommunicationError when no KNX RF interface is connected, it refuses
+        the value or keeps another one. Calls run one after the other.
         """
-        if not self._established or self._info is None:
-            raise CommunicationError("KNX USB interface not connected")
-        if self._medium is not KNXMedium.RF:
-            raise CommunicationError("KNX USB interface is no KNX RF interface")
-        try:
-            await self._property_write(
-                ResourceObjectType.OBJECT_RF_MEDIUM_OBJECT,
-                ResourceRFMediumPropertyId.PID_RF_MULTI_TYPE,
-                bytes((int(rf_multi),)),
-            )
-        except CommunicationError as ex:
-            raise CommunicationError(
-                f"Could not set the RF Multi type of KNX USB interface "
-                f"{self.device_info}: {ex}"
-            ) from ex
-        self._info = replace(self._info, rf_multi=rf_multi)
+        async with self._rf_lock:
+            self._check_rf_interface()
+            try:
+                # bit 0 is the RF-Multi Type, bits 1…7 are reserved and always 0 -
+                # KNX v01.10.01 - Resources 03.05.01 - §4.15.3.1.2
+                await self._property_write(
+                    ResourceObjectType.OBJECT_RF_MEDIUM_OBJECT,
+                    ResourceRFMediumPropertyId.PID_RF_MULTI_TYPE,
+                    bytes((int(rf_multi),)),
+                )
+                data = await self._property_read(
+                    ResourceObjectType.OBJECT_RF_MEDIUM_OBJECT,
+                    ResourceRFMediumPropertyId.PID_RF_MULTI_TYPE,
+                )
+            except CommunicationError as ex:
+                raise CommunicationError(
+                    f"Could not set the RF Multi type of KNX USB interface "
+                    f"{self.device_info}: {ex}"
+                ) from ex
+            actual = _rf_multi_of(data)
+            if self._info is not None:
+                self._info = replace(self._info, rf_multi=actual)
+            if actual is not rf_multi:
+                kept = "Multi" if actual else "Ready"
+                raise CommunicationError(
+                    f"KNX USB interface {self.device_info} kept the KNX RF {kept} type"
+                )
 
     async def _write_rf_domain_address(self, new: bytes, current: bytes | None) -> None:
         """
         Set the Domain Address of an RF interface to `new`. Raise CommunicationError when that fails.
 
-        M_PropWrite of the RF Medium Object, where it is mandatory - KNX v01.10.01 -
-        Resources 03.05.01 - §4.15.8; the interface keeps a copy in the Device Object
-        in step. A positive M_PropWrite.con is the confirmation, and the address
-        applies at once - KNX v02.01.01 - Configuration Procedures 03.05.03 -
-        §3.13.3.2.
+        M_PropWrite of PID_RF_DOMAIN_ADDRESS in the object it was read from (see
+        `_read_rf_domain_address()`); when it couldn't be read, in the RF Medium
+        Object, else in the Device Object. The interface keeps a copy in the other
+        object in step - KNX v01.10.01 - Resources 03.05.01 - §4.15.8. A positive
+        M_PropWrite.con is the confirmation, and the address applies at once -
+        KNX v02.01.01 - Configuration Procedures 03.05.03 - §3.13.3.2 (Device
+        Object), §3.13.4.2 (RF Medium Object).
         """
-        try:
-            await self._property_write(
-                ResourceObjectType.OBJECT_RF_MEDIUM_OBJECT,
-                ResourceRFMediumPropertyId.PID_RF_DOMAIN_ADDRESS,
-                new,
+        errors: list[str] = []
+        for object_type, property_id in _RF_DOMAIN_ADDRESS_PROPERTIES:
+            if self._rf_domain_address_object not in (None, object_type):
+                continue
+            try:
+                await self._property_write(object_type, property_id, new)
+            except CommunicationError as ex:
+                errors.append(str(ex))
+                continue
+            self._rf_domain_address_object = object_type
+            logger.info(
+                "Changed the RF Domain Address of KNX USB interface %s from %s to %s",
+                self.device_info,
+                current.hex() if current is not None else "unknown",
+                new.hex(),
             )
-        except CommunicationError as ex:
-            raise CommunicationError(
-                f"Could not set the RF Domain Address of KNX USB interface "
-                f"{self.device_info} to {new.hex()}: {ex}"
-            ) from ex
-        logger.info(
-            "Changed the RF Domain Address of KNX USB interface %s from %s to %s",
-            self.device_info,
-            current.hex() if current is not None else "unknown",
-            new.hex(),
+            return
+        raise CommunicationError(
+            f"Could not set the RF Domain Address of KNX USB interface "
+            f"{self.device_info} to {new.hex()}: {'; '.join(errors)}"
         )
 
     async def _read_rf_multi_type(self) -> bool:
@@ -709,7 +793,7 @@ class USBTunnel(Interface):
         Read whether an RF interface operates as a KNX RF Multi device.
 
         A KNX RF Ready interface has no PID_RF_MULTI_TYPE - KNX v01.10.01 - Resources
-        03.05.01 - §4.15.3.
+        03.05.01 - §4.15.3.3.
         """
         try:
             data = await self._property_read(
@@ -718,7 +802,7 @@ class USBTunnel(Interface):
             )
         except CommunicationError:
             return False
-        return bool(data[:1]) and bool(data[0] & 0x01)
+        return _rf_multi_of(data)
 
     async def _read_max_apdu_length(self) -> int:
         """Read the maximum APDU length of the interface, 15 when it isn't available."""
@@ -1157,15 +1241,24 @@ class USBTunnel(Interface):
                 "The individual address of the KNX USB interface is unknown: "
                 "Data Secure telegrams can't be sent"
             )
-        raw_cemi = cemi.to_knx()
-        if self._medium is KNXMedium.RF:
-            raw_cemi = with_rf_medium_info(raw_cemi)
         if self._emi is EMIID.CEMI:
+            if (
+                self._medium is KNXMedium.RF
+                and cemi.code is CEMIMessageCode.L_DATA_REQ
+                and cemi.info.rf_medium_info() is None
+            ):
+                # the interface inserts its own Domain Address and frame number
+                cemi = CEMIFrame(
+                    code=cemi.code,
+                    info=cemi.info.with_rf_medium_info(RFMediumInfo()),
+                    data=cemi.data,
+                )
+            raw_cemi = cemi.to_knx()
             self._last_request_source = _l_data_source(raw_cemi)
             await self._send_tunnel_frame(raw_cemi)
             return
         try:
-            raw = emi.l_data_req_from_cemi(self._emi, raw_cemi)
+            raw = emi.l_data_req_from_cemi(self._emi, cemi.to_knx())
         except ConversionError as ex:
             raise CommunicationError(
                 f"Can't send this through an {_EMI_NAMES[self._emi]} interface: {ex}"
@@ -1364,6 +1457,11 @@ def _preferred_emi_type(supported: SupportedEMIType) -> EMIID:
         if flag in supported:
             return emi_id
     raise CommunicationError("KNX USB interface supports no EMI type")
+
+
+def _rf_multi_of(data: bytes) -> bool:
+    """Return whether a PID_RF_MULTI_TYPE value is the KNX RF Multi type (bit 0)."""
+    return bool(data[:1]) and bool(data[0] & 0x01)
 
 
 def _l_data_source(raw_cemi: bytes) -> IndividualAddress | None:

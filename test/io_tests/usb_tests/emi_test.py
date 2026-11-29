@@ -15,6 +15,7 @@ from xknx.exceptions import CommunicationError, ConversionError
 from xknx.io.usb import USBTunnel, emi, tunnel as usb_tunnel
 from xknx.io.usb.const import EMIID, DeviceFeature
 from xknx.io.usb.emi import EMILayer
+from xknx.knxip.knxip_enum import KNXMedium
 from xknx.secure.keyring import sync_load_keyring
 from xknx.telegram import GroupAddress, IndividualAddress, Telegram
 from xknx.telegram.apci import GroupValueWrite
@@ -434,6 +435,7 @@ class TestMaskVersion:
         await tunnel.connect()
         assert tunnel.info is not None
         assert tunnel.info.mask_version == mask_version
+        assert tunnel.info.medium is KNXMedium.TP1
         assert tunnel.info.individual_address == IndividualAddress("1.1.5")
         await tunnel.disconnect()
 
@@ -453,6 +455,7 @@ class TestMaskVersion:
             await tunnel.connect()
         assert tunnel.info is not None
         assert tunnel.info.mask_version is None
+        assert tunnel.info.medium is None
         assert tunnel.info.individual_address is None
         assert "mask version unknown" in caplog.text
         await tunnel.disconnect()
