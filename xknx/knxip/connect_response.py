@@ -37,6 +37,8 @@ class ConnectResponse(KNXIPBodyResponse):
 
     def calculated_length(self) -> int:
         """Get length of KNX/IP body."""
+        if self.status_code is not ErrorCode.E_NO_ERROR:
+            return 2
         return 2 + HPAI.LENGTH + self.crd.calculated_length()
 
     def from_knx(self, raw: bytes) -> int:
@@ -61,8 +63,14 @@ class ConnectResponse(KNXIPBodyResponse):
         return pos
 
     def to_knx(self) -> bytes:
-        """Serialize to KNX/IP raw data."""
+        """
+        Serialize to KNX/IP raw data.
 
+        Only a successful CONNECT_RESPONSE carries the data endpoint and the CRD -
+        KNX v01.06.02 - Core 03.08.02 - §7.8.2.
+        """
+        if self.status_code is not ErrorCode.E_NO_ERROR:
+            return bytes((self.communication_channel, self.status_code.value))
         return (
             bytes((self.communication_channel, self.status_code.value))
             + self.data_endpoint.to_knx()

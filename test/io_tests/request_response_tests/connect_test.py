@@ -66,6 +66,12 @@ class TestConnect:
         assert connect._response is None
         assert connect._error_code is ErrorCode.E_CONNECTION_ID
 
+        # Refusal of 8 octets, without data endpoint and CRD:
+        short_refusal, _ = KNXIPFrame.from_knx(bytes.fromhex("06 10 02 06 00 08 00 24"))
+        connect._response_rec_callback(short_refusal, HPAI(), None)
+        assert connect._response is None
+        assert connect._error_code is ErrorCode.E_NO_MORE_CONNECTIONS
+
         # Correct Response KNX/IP-Frame:
         res_knxipframe = KNXIPFrame.init_from_body(
             ConnectResponse(

@@ -151,6 +151,19 @@ class TestKNXIPTunnellingFeature:
         with pytest.raises(CouldNotParseKNXIP):
             KNXIPFrame.from_knx(raw)
 
+    def test_response_unknown_feature_to_knx(self) -> None:
+        """Test a server's E_ADDRESS_VOID response to an unknown feature carries its id and no value."""
+        response = TunnellingFeatureResponse(
+            communication_channel_id=1,
+            sequence_counter=23,
+            feature_type=0x55,
+            return_code=ReturnCode.E_ADDRESS_VOID,
+        )
+        assert response.feature_id == 0x55
+        assert KNXIPFrame.init_from_body(response).to_knx() == bytes.fromhex(
+            "06 10 04 23 00 0c 04 01 17 00 55 fd"
+        )
+
     def test_from_knx_empty_body(self) -> None:
         """Test parsing Get without body raises CouldNotParseKNXIP."""
         raw = bytes.fromhex("06 10 04 22 00 06")

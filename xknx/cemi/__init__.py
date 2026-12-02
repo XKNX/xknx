@@ -19,3 +19,4 @@ from .flags import (
     CEMIFrameType,
     CEMIPriority,
 )
+from .rf import RFMediumInfo, RFSignalStrength
