@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..exceptions import ConversionError
-from .dpt import DPTComplex, DPTComplexData
+from .dpt import DPTComplex, DPTComplexData, DPTComplexFieldSchema
 from .dpt_20 import ApplicationArea, ErrorClassHVAC, ErrorClassSystem, Priority
 from .helpers.metadata import RANGE_UINT8
 from .payload import DPTArray, DPTBinary
@@ -55,6 +55,11 @@ class AlarmInfo(DPTComplexData):
     in_alarm: bool = False
     alarm_un_ack: bool = False
     locked: bool = False
+
+    def __post_init__(self) -> None:
+        """Keep one representation of 'no priority': None."""
+        if self.alarm_priority is Priority.VOID:
+            self.alarm_priority = None
 
     @property
     def error_class_enum(self) -> ErrorClassSystem | ErrorClassHVAC | None:
@@ -132,6 +137,19 @@ class AlarmInfo(DPTComplexData):
             "alarm_un_ack": self.alarm_un_ack,
             "locked": self.locked,
         }
+
+    @classmethod
+    def get_dict_schema(cls) -> list[DPTComplexFieldSchema]:
+        """Return schema for the dict used in as_dict() / from_dict()."""
+        # zero-argument super() fails in slots dataclasses on Python 3.11
+        schema = super(AlarmInfo, cls).get_dict_schema()  # pylint: disable=super-with-arguments
+        for entry in schema:
+            if entry["name"] == "alarm_priority":
+                # 'void' is no priority, which this type represents as None
+                entry["options"] = [
+                    option for option in entry["options"] if option != "void"
+                ]
+        return schema
 
 
 class DPTAlarmInfo(DPTComplex[AlarmInfo]):
