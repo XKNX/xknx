@@ -8,8 +8,24 @@ nav_order: 2
 
 # Unreleased changes
 
+### Connection
+
+- KNX USB interfaces: `ConnectionConfig(connection_type=ConnectionType.USB, usb_config=USBConfig(...))` connects to the bus through a KNX USB interface - KNX v01.03.04 - Basic and System Components - Couplers 09.03 - §3. Needs the optional dependency `hidapi`: `pip install xknx[usb]`.
+  - cEMI is used where the interface supports it, else EMI2 or EMI1, whose data link layer messages are converted to and from cEMI - KNX v01.04.02 - External Message Interface 03.06.03 - §3. EMI1 and EMI2 carry standard frames only; with Data Secure such an interface is warned about.
+  - On connect the interface is set up: supported and active EMI type, bus connection status, mask version, then the data link layer (cEMI: PID_COMM_MODE, read back to verify - KNX v01.04.02 - External Message Interface 03.06.03 - §4.2.2.4.2). After an M_Reset.ind it is set up again. An EMI1/EMI2 interface is switched back to its normal mode on disconnect, or restarted (DMP_Restart_LEmi1) when its mode before isn't known.
+  - The interface's individual address becomes `xknx.current_address`: a cEMI interface's from the cEMI Server Object (masks 0310h/2311h) or the Device Object, else from its first L_Data.con; EMI2 through PEI_Identify; EMI1 from 0117h for the BCU 1/BCU 2 masks. With Data Secure, Data Secure telegrams are not sent while the address is unknown, and an address that is none of the keyring's interfaces is warned about.
+  - The connection state follows the interface's bus connection: DISCONNECTED while it reports no bus, CONNECTED again when the bus is back.
+  - `xknx.io.usb.find_usb_interfaces()` lists the interfaces connected to the host, `KNXIPInterface.usb_interface_info()` what a connected one reported. An unplugged interface is connected again when it is back.
+  - On macOS hidapi is imported on a thread of its own that is kept until the interpreter exits: hidapi has to be shut down while the thread that imported it is still running, else the interpreter crashes at exit (also with `ConnectionConfig(threaded=True)`).
+  - `USBTunnel(busmonitor=True)` switches the interface to the bus monitor mode and passes every L_Busmon.ind on.
+  - KNX RF interfaces (mask 2311h): L_Data.req frames get the RF medium information the interface completes with its own Domain Address and frame number - KNX v01.04.02 - External Message Interface 03.06.03 - §4.1.4.3.2; `USBInterfaceInfo` has the `medium` (from the mask version, else PID_MEDIUM_TYPE - KNX v02.01.01 - Configuration Procedures 03.05.03 - §3.13.2.1; None when unknown), the `rf_domain_address` and whether it operates as a KNX RF Multi device (`rf_multi`, PID_RF_MULTI_TYPE - KNX v01.10.01 - Resources 03.05.01 - §4.15.3).
+  - `USBConfig(rf_domain_address=...)` sets the Domain Address of a KNX RF interface on connect when it has another one; the change persists in the interface, and the connect fails when it can't be set; `KNXIPInterface.set_usb_rf_domain_address()` sets it on the open connection - M_PropWrite of PID_RF_DOMAIN_ADDRESS in the RF Medium Object, or in the Device Object of the older cEMI RF profiles - KNX v02.01.01 - Configuration Procedures 03.05.03 - §3.13.3.2, §3.13.4.2, KNX v01.10.01 - Resources 03.05.01 - §4.15.8, KNX v02.02.01 - Profiles 06 - §A.3.2. `KNXIPInterface.set_usb_rf_multi_type()` sets whether it operates as a KNX RF Multi device and reads the value back (PID_RF_MULTI_TYPE - KNX v01.10.01 - Resources 03.05.01 - §4.15.3.2, KNX v06 - RF Multi S-Mode device Profiles AN186 - §2.3.1.1).
+- `ResourceCEMIServerPropertyId.PID_CEMI_SERVER_SNA` (57), `ResourceRFMediumPropertyId.PID_RF_DOMAIN_ADDRESS` (56) and `xknx.exceptions.CouldNotParseUSBFrame` added.
+- `xknx.cemi.RFMediumInfo`: `CEMIInfo.rf_medium_info()` reads the RF medium information of a cEMI frame, `CEMIInfo.with_rf_medium_info()` sets it, `CEMIInfo.items()` lists the additional information - KNX v01.04.02 - External Message Interface 03.06.03 - §4.1.4.3.
+
 ### Protocol
 
+- `CEMIFrame.from_knx()` parses KNX RF L_Data frames whose NPDU length octet is void (00h): with RF medium information in the additional information the length is taken from the frame - KNX v01.04.02 - External Message Interface 03.06.03 - §4.1.5.3.2 NOTE 1, §4.1.5.4.2, §4.1.5.4.3. Such L_Data.ind and L_Data.con were dropped before.
 - Decode and serialize negative `FunctionPropertyStateResponse` messages without return code and data (KNX v02.01.01 - Application Layer 03.03.07 - §3.4.7.3). A missing return code is represented as `None`, distinct from success (`0`).
 - Accept function-specific return codes in `FunctionPropertyExtStateResponse` instead of failing to decode the telegram (KNX v02.01.01 - Application Layer 03.03.07 - §3.4.8.3). Return codes not in the `ReturnCode` enum are represented as `int`.
 
