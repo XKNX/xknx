@@ -22,7 +22,9 @@ from xknx.dpt import (
 from xknx.dpt.dpt_20 import HVACControllerMode, HVACOperationMode, HVACStatus
 from xknx.exceptions import ConversionError, DeviceIllegalValue
 from xknx.telegram import GroupAddress, Telegram
-from xknx.telegram.apci import GroupValueRead, GroupValueWrite
+from xknx.telegram.apci import GroupValueRead, GroupValueResponse, GroupValueWrite
+
+from ..conftest import EventLoopClockAdvancer
 
 DPT_20102_MODES = [
     HVACOperationMode.AUTO,
@@ -439,7 +441,9 @@ class TestClimate:
         )
         assert climate_mode.controller_mode == HVACControllerMode.COOL
 
-    async def test_binary_operation_modes_all_off_standby(self) -> None:
+    async def test_binary_operation_modes_all_off_standby(
+        self, time_travel: EventLoopClockAdvancer
+    ) -> None:
         """Test Standby is set when all binary operation mode objects are off."""
         xknx = XKNX()
         after_update_callback = Mock()
@@ -465,8 +469,11 @@ class TestClimate:
         assert climate_mode.operation_mode == HVACOperationMode.COMFORT
         after_update_callback.assert_called_once()
         after_update_callback.reset_mock()
-        # comfort switched off, nothing else on -> Standby
+        # comfort switched off, nothing else on -> Standby after the debounce time
         _process("1/2/5", False)
+        assert climate_mode.operation_mode == HVACOperationMode.COMFORT
+        after_update_callback.assert_not_called()
+        await time_travel(ClimateMode.DEBOUNCE_TIMEOUT)
         assert climate_mode.operation_mode == HVACOperationMode.STANDBY
         after_update_callback.assert_called_once()
         after_update_callback.reset_mock()
@@ -477,9 +484,11 @@ class TestClimate:
         assert climate_mode.operation_mode == HVACOperationMode.BUILDING_PROTECTION
         after_update_callback.reset_mock()
         _process("1/2/6", False)
+        await time_travel(ClimateMode.DEBOUNCE_TIMEOUT)
         assert climate_mode.operation_mode == HVACOperationMode.BUILDING_PROTECTION
         after_update_callback.assert_not_called()
         _process("1/2/7", False)
+        await time_travel(ClimateMode.DEBOUNCE_TIMEOUT)
         assert climate_mode.operation_mode == HVACOperationMode.STANDBY
         after_update_callback.assert_called_once()
         after_update_callback.reset_mock()
@@ -493,8 +502,109 @@ class TestClimate:
         assert xknx.telegrams.qsize() == 3
         while not xknx.telegrams.empty():
             climate_mode.process(xknx.telegrams.get_nowait())
+        await time_travel(ClimateMode.DEBOUNCE_TIMEOUT)
         assert climate_mode.operation_mode == HVACOperationMode.ECONOMY
         after_update_callback.assert_called_once()
+
+    async def test_binary_operation_modes_off_before_on(
+        self, time_travel: EventLoopClockAdvancer
+    ) -> None:
+        """Test no transient Standby when the previous mode is switched off before the new one is switched on."""
+        xknx = XKNX()
+        after_update_callback = Mock()
+        climate_mode = ClimateMode(
+            xknx,
+            name="TestClimate",
+            group_address_operation_mode_comfort="1/2/5",
+            group_address_operation_mode_economy="1/2/6",
+            group_address_operation_mode_protection="1/2/7",
+            device_updated_cb=after_update_callback,
+        )
+
+        def _process(group_address: str, value: bool) -> None:
+            climate_mode.process(
+                Telegram(
+                    destination_address=GroupAddress(group_address),
+                    payload=GroupValueWrite(DPTBinary(value)),
+                )
+            )
+
+        _process("1/2/5", True)
+        after_update_callback.reset_mock()
+        _process("1/2/5", False)
+        await time_travel(ClimateMode.DEBOUNCE_TIMEOUT / 2)
+        _process("1/2/6", True)
+        assert climate_mode.operation_mode == HVACOperationMode.ECONOMY
+        after_update_callback.assert_called_once()
+        await time_travel(ClimateMode.DEBOUNCE_TIMEOUT)
+        assert climate_mode.operation_mode == HVACOperationMode.ECONOMY
+        after_update_callback.assert_called_once()
+        after_update_callback.reset_mock()
+
+        # setting a mode while Standby is pending - telegrams are not processed (not sent)
+        _process("1/2/6", False)
+        await climate_mode.set_operation_mode(HVACOperationMode.COMFORT)
+        assert climate_mode.operation_mode == HVACOperationMode.COMFORT
+        await time_travel(ClimateMode.DEBOUNCE_TIMEOUT)
+        assert climate_mode.operation_mode == HVACOperationMode.COMFORT
+        after_update_callback.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "restored_mode",
+        [
+            HVACOperationMode.COMFORT,
+            HVACOperationMode.ECONOMY,
+            HVACOperationMode.BUILDING_PROTECTION,
+        ],
+    )
+    async def test_binary_operation_modes_all_off_responses(
+        self,
+        time_travel: EventLoopClockAdvancer,
+        restored_mode: HVACOperationMode,
+    ) -> None:
+        """Test Standby is set when all binary objects answer off after a mode was set from outside."""
+        xknx = XKNX()
+        after_update_callback = Mock()
+        climate_mode = ClimateMode(
+            xknx,
+            name="TestClimate",
+            group_address_operation_mode_comfort="1/2/5",
+            group_address_operation_mode_economy="1/2/6",
+            group_address_operation_mode_protection="1/2/7",
+            device_updated_cb=after_update_callback,
+        )
+        climate = Climate(xknx, name="TestClimate", mode=climate_mode)
+        xknx.devices.async_add(climate)
+        # eg. restored by a consumer before the state was read
+        climate_mode.operation_mode = restored_mode
+        for group_address in ("1/2/5", "1/2/6", "1/2/7"):
+            xknx.devices.process(
+                Telegram(
+                    destination_address=GroupAddress(group_address),
+                    payload=GroupValueResponse(DPTBinary(False)),
+                )
+            )
+        assert climate_mode.operation_mode == restored_mode
+        await time_travel(ClimateMode.DEBOUNCE_TIMEOUT)
+        assert climate_mode.operation_mode == HVACOperationMode.STANDBY
+        after_update_callback.assert_called_once()
+
+        # a pending Standby is dropped when the device is removed
+        climate_mode.process(
+            Telegram(
+                destination_address=GroupAddress("1/2/5"),
+                payload=GroupValueWrite(DPTBinary(True)),
+            )
+        )
+        climate_mode.process(
+            Telegram(
+                destination_address=GroupAddress("1/2/5"),
+                payload=GroupValueWrite(DPTBinary(False)),
+            )
+        )
+        xknx.devices.async_remove(climate)
+        await time_travel(ClimateMode.DEBOUNCE_TIMEOUT)
+        assert climate_mode.operation_mode == HVACOperationMode.COMFORT
 
     async def test_binary_operation_modes_off_with_combined_object(self) -> None:
         """Test a binary operation mode object switched off is ignored when DPT 20.102 is used."""

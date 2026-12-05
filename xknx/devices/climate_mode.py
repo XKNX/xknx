@@ -12,6 +12,7 @@ from functools import partial
 import logging
 from typing import TYPE_CHECKING, Any
 
+from xknx.core import Task
 from xknx.dpt.dpt_1 import HeatCool
 from xknx.dpt.dpt_20 import HVACControllerMode, HVACOperationMode, HVACStatus
 from xknx.exceptions import DeviceIllegalValue
@@ -36,6 +37,9 @@ logger = logging.getLogger("xknx.log")
 
 class ClimateMode(Device):
     """Class for managing the climate mode."""
+
+    # time to wait for another binary operation mode object before Standby is set
+    DEBOUNCE_TIMEOUT = 0.2
 
     def __init__(
         self,
@@ -153,6 +157,13 @@ class ClimateMode(Device):
         self.operation_mode = HVACOperationMode.STANDBY
         self.controller_mode = HVACControllerMode.HEAT
 
+        # sets Standby when all binary operation mode objects stay off
+        self._binary_standby_task = Task(
+            name=f"climate_mode.binary_standby_{id(self)}",
+            target=self._binary_operation_modes_off,
+            wait_before_start=self.DEBOUNCE_TIMEOUT,
+        )
+
         self._operation_modes = self.gather_operation_modes(only_writable=True)
         if operation_modes is not None:
             custom_operation_modes = []
@@ -189,6 +200,10 @@ class ClimateMode(Device):
         self.supports_controller_mode = bool(
             self.gather_controller_modes(only_writable=False)
         )
+
+    def async_remove_tasks(self) -> None:
+        """Remove async tasks of device."""
+        self.xknx.task_registry.remove_task(self._binary_standby_task)
 
     def _iter_remote_values(
         self,
@@ -227,7 +242,9 @@ class ClimateMode(Device):
 
         `operation_mode` is `None` when the object for `binary_mode` was switched off.
         When no other binary operation mode object is on and the binary objects are
-        the only source of the operation mode, this means Standby.
+        the only source of the operation mode, this means Standby. It is set after
+        `DEBOUNCE_TIMEOUT` so no transient Standby is reported when the object of
+        the new mode is switched on after the one of the previous mode was switched off.
         """
         if operation_mode is None:
             if (
@@ -240,11 +257,22 @@ class ClimateMode(Device):
                 # an inactive mode was switched off - eg. the previous mode after
                 # the new one was already set
                 return
-            if any(rv.value is not None for rv in self._iter_binary_operation_modes()):
-                # another mode is on
+            if self._any_binary_operation_mode_on():
                 return
-            operation_mode = HVACOperationMode.STANDBY
+            # wait for the object of a new mode to be switched on
+            self.xknx.task_registry.start_task(self._binary_standby_task)
+            return
+        self._binary_standby_task.cancel()
         self._set_internal_operation_mode(operation_mode)
+
+    def _any_binary_operation_mode_on(self) -> bool:
+        """Return if a binary operation mode object is on."""
+        return any(rv.value is not None for rv in self._iter_binary_operation_modes())
+
+    def _binary_operation_modes_off(self) -> None:
+        """Set Standby if all binary operation mode objects are still off."""
+        if not self._any_binary_operation_mode_on():
+            self._set_internal_operation_mode(HVACOperationMode.STANDBY)
 
     def _set_internal_controller_mode(
         self, controller_mode: HVACControllerMode
@@ -285,6 +313,8 @@ class ClimateMode(Device):
             if rv.writable and not self._skip_uninitialized_status(rv):
                 rv.set_operation_mode(operation_mode)
 
+        # a pending Standby of the binary operation mode objects is obsolete
+        self._binary_standby_task.cancel()
         self._set_internal_operation_mode(operation_mode)
 
     async def set_controller_mode(self, controller_mode: HVACControllerMode) -> None:
