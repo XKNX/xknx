@@ -200,7 +200,7 @@ class ExposeSensor(Device):
         device whose tasks have not been started (yet).
         """
         if self._cooldown_task is None:
-            if not self.cooldown > 0:
+            if self.cooldown <= 0:
                 return
             self._cooldown_task = Task(
                 name=f"expose_sensor.cooldown_{id(self)}",
