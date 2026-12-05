@@ -310,7 +310,7 @@ class ClimateMode(Device):
             )
 
         for rv in self._iter_remote_values():
-            if rv.writable and not self._skip_uninitialized_status(rv):
+            if rv.writable and not self._skip_uninitialized_hvac_status(rv):
                 rv.set_operation_mode(operation_mode)
 
         # a pending Standby of the binary operation mode objects is obsolete
@@ -328,12 +328,14 @@ class ClimateMode(Device):
             )
 
         for rv in self._iter_remote_values():
-            if rv.writable and not self._skip_uninitialized_status(rv):
+            if rv.writable and not self._skip_uninitialized_hvac_status(rv):
                 rv.set_controller_mode(controller_mode)
 
         self._set_internal_controller_mode(controller_mode)
 
-    def _skip_uninitialized_status(self, rv: RemoteValueClimateModeBase[Any]) -> bool:
+    def _skip_uninitialized_hvac_status(
+        self, rv: RemoteValueClimateModeBase[Any]
+    ) -> bool:
         """
         Return if `rv` is a controller status RemoteValue that can not be written yet.
 
