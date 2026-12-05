@@ -198,10 +198,7 @@ class ClimateMode(Device):
         yield self.remote_value_controller_mode
         yield self.remote_value_controller_status
         yield self.remote_value_heat_cool
-        yield self.remote_value_operation_mode_comfort
-        yield self.remote_value_operation_mode_economy
-        yield self.remote_value_operation_mode_protection
-        yield self.remote_value_operation_mode_standby
+        yield from self._iter_binary_operation_modes()
 
     def _iter_binary_operation_modes(
         self,
