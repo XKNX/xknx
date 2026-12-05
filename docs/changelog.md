@@ -30,7 +30,7 @@ nav_order: 2
 
 ### Devices
 
-- Cover: a second `set_position()` while the up/down telegram of a previous one is still queued no longer cancels the auto stopper (the cover drove to the end position instead of stopping at the requested position).
+- Cover: a second `set_position()` while the up/down telegram of a previous one is still queued no longer cancels the auto stopper (the cover drove to the end position instead of stopping at the requested position). An up/down telegram received from the bus always cancels the auto stopper, also while an up/down telegram of `set_position()` is still queued or was never sent.
 - Cover: `TravelCalculator` no longer raises `ZeroDivisionError` for a cover configured with travel time `0` - the target position is reached immediately.
 - Climate: `RemoteValueSetpointShift` rounds to the nearest `setpoint_shift_step` instead of truncating (`0.3` K at step `0.1` was sent as `0.2` K) and decoded values are rounded to the precision of the step (`0.3` instead of `0.30000000000000004`). **Behaviour change**
 - Climate: the operation mode and controller mode RemoteValues of a `ClimateMode` passed as `mode` are registered with the `StateUpdater` when the `Climate` device is added, so they are read at start and refreshed like the other state addresses.
