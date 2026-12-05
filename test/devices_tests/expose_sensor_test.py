@@ -709,6 +709,113 @@ class TestExposeSensor:
 
         await xknx.stop()
 
+    async def test_tasks_changed_cooldown_and_periodic_send(
+        self,
+        xknx_no_interface: XKNX,
+        time_travel: EventLoopClockAdvancer,
+    ) -> None:
+        """Test changed cooldown and periodic_send apply when the tasks are started again."""
+        xknx = xknx_no_interface
+        xknx.connection_manager.connection_state_changed(XknxConnectionState.CONNECTED)
+        xknx.cemi_handler = AsyncMock()
+        expose_sensor = ExposeSensor(
+            xknx,
+            value_type="switch",
+            name="TestSensor",
+            group_address="1/2/3",
+        )
+        assert expose_sensor.cooldown == 0
+        assert expose_sensor.periodic_send == 0
+        xknx.devices.async_add(expose_sensor)
+        await xknx.start()
+        assert expose_sensor._cooldown_task is None
+        assert expose_sensor._periodic_send_task is None
+
+        # no cooldown and no periodic send
+        await expose_sensor.set(True)
+        await expose_sensor.set(False)
+        await time_travel(0)
+        assert xknx.cemi_handler.send_telegram.call_count == 2
+        xknx.cemi_handler.send_telegram.reset_mock()
+        await time_travel(100)
+        xknx.cemi_handler.send_telegram.assert_not_called()
+
+        # changed values don't apply to started tasks
+        expose_sensor.cooldown = 2
+        expose_sensor.periodic_send = 10
+        await time_travel(10)
+        xknx.cemi_handler.send_telegram.assert_not_called()
+
+        # enabled after re-adding the device
+        xknx.devices.async_remove(expose_sensor)
+        xknx.devices.async_add(expose_sensor)
+        await time_travel(10)
+        xknx.cemi_handler.send_telegram.assert_called_once_with(
+            Telegram(
+                destination_address=GroupAddress("1/2/3"),
+                payload=GroupValueWrite(DPTBinary(False)),
+            )
+        )
+        xknx.cemi_handler.send_telegram.reset_mock()
+        # in cooldown started by the periodic telegram
+        await expose_sensor.set(True)
+        await time_travel(0)
+        xknx.cemi_handler.send_telegram.assert_not_called()
+        await time_travel(2)
+        xknx.cemi_handler.send_telegram.assert_called_once_with(
+            Telegram(
+                destination_address=GroupAddress("1/2/3"),
+                payload=GroupValueWrite(DPTBinary(True)),
+            )
+        )
+        xknx.cemi_handler.send_telegram.reset_mock()
+
+        # changed interval applies after XKNX was restarted; cooldown disabled again
+        expose_sensor.cooldown = 0
+        expose_sensor.periodic_send = 5
+        await xknx.stop()
+        assert expose_sensor._cooldown_task is None
+        assert expose_sensor._periodic_send_task is None
+        await xknx.start()
+        xknx.connection_manager.connection_state_changed(XknxConnectionState.CONNECTED)
+        await time_travel(5)
+        xknx.cemi_handler.send_telegram.assert_called_once()
+        xknx.cemi_handler.send_telegram.reset_mock()
+        await expose_sensor.set(False)
+        await expose_sensor.set(True)
+        await time_travel(0)
+        assert xknx.cemi_handler.send_telegram.call_count == 2
+        assert expose_sensor._cooldown_task is None
+
+        await xknx.stop()
+
+    async def test_cooldown_before_tasks_started(
+        self,
+        xknx_no_interface: XKNX,
+        time_travel: EventLoopClockAdvancer,
+    ) -> None:
+        """Test cooldown applies to values set before the tasks of the device were started."""
+        xknx = xknx_no_interface
+        expose_sensor = ExposeSensor(
+            xknx,
+            value_type="switch",
+            name="TestSensor",
+            group_address="1/2/3",
+            cooldown=2,
+            periodic_send=10,
+        )
+        # not added to xknx.devices, XKNX not started
+        assert expose_sensor._cooldown_task is None
+        await expose_sensor.set(True)
+        assert xknx.telegrams.qsize() == 1
+        assert expose_sensor._cooldown_task is not None
+        assert not expose_sensor._cooldown_task.done()
+        assert expose_sensor._periodic_send_task is None
+        await expose_sensor.set(False)
+        assert xknx.telegrams.qsize() == 1
+
+        xknx.task_registry.remove_task(expose_sensor._cooldown_task)
+
     async def test_periodic_send_local_value(
         self,
         xknx_no_interface: XKNX,

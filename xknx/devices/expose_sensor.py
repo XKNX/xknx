@@ -65,6 +65,9 @@ class ExposeSensor(Device):
             value is sent when the cooldown ends. ``0`` (default) disables cooldown.
         periodic_send: Interval in seconds for automatically re-sending the
             current value. A value of ``0`` (default) disables periodic sending.
+            `cooldown` and `periodic_send` are attributes of the device. Changed
+            values apply the next time the tasks of the device are started - when
+            it is added to `xknx.devices` again or XKNX is restarted.
         device_updated_cb: Callback invoked when the device has been
             updated.
 
@@ -96,28 +99,11 @@ class ExposeSensor(Device):
             )
         # the next payload to be sent after cooldown or the last sent payload
         self._payload_after_cooldown: DPTArray | DPTBinary | None = None
-        self._cooldown_task = (
-            Task(
-                name=f"expose_sensor.cooldown_{id(self)}",
-                target=self._cooldown_send,
-                wait_before_start=cooldown,
-                wait_for_connection=True,
-                repeat_after=0,  # canceled after 1 iteration in _cooldown_send if no new value
-            )
-            if cooldown and cooldown > 0
-            else None
-        )
-        self._periodic_send_task: Task | None = (
-            Task(
-                name=f"expose_sensor.periodic_send_{id(self)}",
-                target=self._periodic_send_impl,
-                restart_after_reconnect=True,
-                wait_before_start=periodic_send,
-                repeat_after=0,
-            )
-            if periodic_send and periodic_send > 0
-            else None
-        )
+        self.cooldown = cooldown
+        self.periodic_send = periodic_send
+        # created when needed from `cooldown` / `periodic_send`
+        self._cooldown_task: Task | None = None
+        self._periodic_send_task: Task | None = None
 
     def _iter_remote_values(self) -> Iterator[RemoteValue[Any]]:
         """Iterate the devices RemoteValue classes."""
@@ -125,16 +111,26 @@ class ExposeSensor(Device):
 
     def async_start_tasks(self) -> None:
         """Start async background tasks of device."""
-        if self._periodic_send_task is not None:
+        # start from scratch to apply the current `cooldown` and `periodic_send`
+        self.async_remove_tasks()
+        if self.periodic_send and self.periodic_send > 0:
+            self._periodic_send_task = Task(
+                name=f"expose_sensor.periodic_send_{id(self)}",
+                target=self._periodic_send_impl,
+                restart_after_reconnect=True,
+                wait_before_start=self.periodic_send,
+                repeat_after=0,
+            )
             self.xknx.task_registry.start_task(self._periodic_send_task)
 
     def async_remove_tasks(self) -> None:
         """Remove async tasks of device."""
-        # keep the Task objects so the device can be started again
         if self._cooldown_task is not None:
             self.xknx.task_registry.remove_task(self._cooldown_task)
+            self._cooldown_task = None
         if self._periodic_send_task is not None:
             self.xknx.task_registry.remove_task(self._periodic_send_task)
+            self._periodic_send_task = None
 
     def process_group_write(self, telegram: GroupValueTelegram) -> None:
         """Process incoming and outgoing GROUP WRITE telegram."""
@@ -168,10 +164,9 @@ class ExposeSensor(Device):
             return
         self._payload_after_cooldown = payload
 
-        if self._cooldown_task is not None:
-            if not self._cooldown_task.done():
-                return
-            self.xknx.task_registry.start_task(self._cooldown_task)
+        if self._cooldown_task is not None and not self._cooldown_task.done():
+            return
+        self._restart_cooldown()
         self.sensor_value.send_raw(payload)
 
     def initialize_value(self, value: Any) -> None:
@@ -197,9 +192,23 @@ class ExposeSensor(Device):
         self.sensor_value.send_raw(self._payload_after_cooldown)  # type: ignore[arg-type]
 
     def _restart_cooldown(self) -> None:
-        """Reset cooldown task."""
+        """
+        Start the cooldown or reset a running one.
+
+        The cooldown task is not started by `async_start_tasks()` but when a
+        value is sent. It is created here so a cooldown also applies to a
+        device whose tasks have not been started (yet).
+        """
         if self._cooldown_task is None:
-            return
+            if not (self.cooldown and self.cooldown > 0):
+                return
+            self._cooldown_task = Task(
+                name=f"expose_sensor.cooldown_{id(self)}",
+                target=self._cooldown_send,
+                wait_before_start=self.cooldown,
+                wait_for_connection=True,
+                repeat_after=0,  # canceled after 1 iteration in _cooldown_send if no new value
+            )
         self.xknx.task_registry.start_task(self._cooldown_task)
 
     async def _periodic_send_impl(self) -> None:
