@@ -600,6 +600,63 @@ class TestClimate:
         assert climate_mode.operation_mode == HVACOperationMode.COMFORT
         after_update_callback.assert_called_once()
 
+    async def test_binary_operation_modes_remaining_mode(
+        self, time_travel: EventLoopClockAdvancer
+    ) -> None:
+        """Test the mode of a binary object that is still on is set when the active one is switched off."""
+        xknx = XKNX()
+        after_update_callback = Mock()
+        climate_mode = ClimateMode(
+            xknx,
+            name="TestClimate",
+            group_address_operation_mode_comfort="1/2/5",
+            group_address_operation_mode_economy="1/2/6",
+            group_address_operation_mode_protection="1/2/7",
+            device_updated_cb=after_update_callback,
+        )
+
+        def _process(group_address: str, value: bool) -> None:
+            climate_mode.process(
+                Telegram(
+                    destination_address=GroupAddress(group_address),
+                    payload=GroupValueWrite(DPTBinary(value)),
+                )
+            )
+
+        # frost protection overrides Comfort - Comfort is resumed when it ends
+        _process("1/2/5", True)
+        _process("1/2/7", True)
+        assert climate_mode.operation_mode == HVACOperationMode.BUILDING_PROTECTION
+        after_update_callback.reset_mock()
+        _process("1/2/7", False)
+        assert climate_mode.operation_mode == HVACOperationMode.COMFORT
+        after_update_callback.assert_called_once()
+        await time_travel(ClimateMode.DEBOUNCE_TIMEOUT)
+        assert climate_mode.operation_mode == HVACOperationMode.COMFORT
+        after_update_callback.assert_called_once()
+
+        # Comfort has priority over Economy
+        _process("1/2/6", True)
+        _process("1/2/7", True)
+        assert climate_mode.operation_mode == HVACOperationMode.BUILDING_PROTECTION
+        _process("1/2/7", False)
+        assert climate_mode.operation_mode == HVACOperationMode.COMFORT
+        _process("1/2/5", False)
+        assert climate_mode.operation_mode == HVACOperationMode.ECONOMY
+        # Building Protection has priority over Comfort
+        _process("1/2/7", True)
+        _process("1/2/5", True)
+        assert climate_mode.operation_mode == HVACOperationMode.COMFORT
+        _process("1/2/5", False)
+        assert climate_mode.operation_mode == HVACOperationMode.BUILDING_PROTECTION
+        # last ones off -> Standby
+        _process("1/2/7", False)
+        assert climate_mode.operation_mode == HVACOperationMode.ECONOMY
+        _process("1/2/6", False)
+        assert climate_mode.operation_mode == HVACOperationMode.ECONOMY
+        await time_travel(ClimateMode.DEBOUNCE_TIMEOUT)
+        assert climate_mode.operation_mode == HVACOperationMode.STANDBY
+
     async def test_binary_operation_modes_outdated_standby_object(
         self, time_travel: EventLoopClockAdvancer
     ) -> None:

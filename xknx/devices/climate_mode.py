@@ -241,11 +241,13 @@ class ClimateMode(Device):
         Set internal value of operation mode from a binary operation mode object.
 
         `operation_mode` is `None` when the object for `binary_mode` was switched off.
-        When no other binary operation mode object is on and no combined object
-        (operation mode or controller status) with a state address reports the
-        operation mode, this means Standby. It is set after
-        `DEBOUNCE_TIMEOUT` so no transient Standby is reported when the object of
-        the new mode is switched on after the one of the previous mode was switched off.
+        Unless a combined object (operation mode or controller status) with a state
+        address reports the operation mode, switching off the active mode means
+        - the mode of another binary object that is still on - eg. Comfort is
+          resumed when Building Protection ends, or
+        - Standby when no other binary object is on. It is set after
+          `DEBOUNCE_TIMEOUT` so no transient Standby is reported when the object of
+          the new mode is switched on after the one of the previous mode was switched off.
         """
         if operation_mode is None:
             if (
@@ -259,30 +261,35 @@ class ClimateMode(Device):
                 # an inactive mode was switched off - eg. the previous mode after
                 # the new one was already set
                 return
-            if self._any_binary_operation_mode_on():
+            operation_mode = self._binary_operation_mode_on()
+            if operation_mode is None:
+                # wait for the object of a new mode to be switched on
+                self.xknx.task_registry.start_task(self._binary_standby_task)
                 return
-            # wait for the object of a new mode to be switched on
-            self.xknx.task_registry.start_task(self._binary_standby_task)
-            return
         self._binary_standby_task.cancel()
         self._set_internal_operation_mode(operation_mode)
 
-    def _any_binary_operation_mode_on(self) -> bool:
+    def _binary_operation_mode_on(self) -> HVACOperationMode | None:
         """
-        Return if a binary operation mode object other than Standby is on.
+        Return the mode of the binary operation mode object that is on.
 
-        The Standby object is left out: its value may be outdated when it is only
-        written to, and it being on means Standby just like all objects being off.
+        If more than one is on, Building Protection has priority over Comfort
+        and Comfort over Economy. The Standby object is left out: its value may be
+        outdated when it is only written to, and it being on means Standby just
+        like all objects being off - `None` is returned for both.
         """
-        return any(
-            rv.value is not None
-            for rv in self._iter_binary_operation_modes()
-            if rv is not self.remote_value_operation_mode_standby
-        )
+        for rv in (
+            self.remote_value_operation_mode_protection,
+            self.remote_value_operation_mode_comfort,
+            self.remote_value_operation_mode_economy,
+        ):
+            if rv.value is not None:
+                return rv.value
+        return None
 
     def _binary_operation_modes_off(self) -> None:
         """Set Standby if all binary operation mode objects are still off."""
-        if not self._any_binary_operation_mode_on():
+        if self._binary_operation_mode_on() is None:
             self._set_internal_operation_mode(HVACOperationMode.STANDBY)
 
     def _set_internal_controller_mode(
