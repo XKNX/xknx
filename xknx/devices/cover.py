@@ -24,12 +24,13 @@ from xknx.remote_value import (
     RemoteValueSwitch,
     RemoteValueUpDown,
 )
+from xknx.telegram import TelegramDirection
 
 from .device import Device, DeviceCallbackType
 from .travelcalculator import TravelCalculator, TravelStatus
 
 if TYPE_CHECKING:
-    from xknx.telegram import GroupValueTelegram, Telegram
+    from xknx.telegram import GroupValueTelegram
     from xknx.xknx import XKNX
 
 logger = logging.getLogger("xknx.log")
@@ -41,9 +42,6 @@ TRAVELING_CALLBACK_INTERVAL: Final = 1
 
 class Cover(Device):
     """Class for managing a cover."""
-
-    # number of own up/down telegrams remembered until they are processed
-    _UPDOWN_TELEGRAMS_MAX: Final = 16
 
     def __init__(
         self,
@@ -148,13 +146,9 @@ class Cover(Device):
             name=f"cover.auto_stopper_{id(self)}",
             target=self._auto_stop,
         )
-        # up/down telegrams sent by this device that were not processed yet - in
-        # the order they were sent
-        self._updown_telegrams: list[Telegram] = []
-        # the up/down telegram of `set_position()` the auto stopper was started for,
-        # until it is processed. Processing it or an up/down telegram sent before it
-        # shall not cancel the auto stopper.
-        self._auto_stop_telegram: Telegram | None = None
+        # number of up/down telegrams sent by `set_position()` for the running auto
+        # stopper that are still queued; processing them shall not cancel it
+        self._auto_stop_pending_telegrams: int = 0
         self._periodic_update_task = Task(
             name=f"cover.periodic_update_{id(self)}",
             target=self._periodic_updater,
@@ -174,14 +168,13 @@ class Cover(Device):
     def async_remove_tasks(self) -> None:
         """Remove async tasks of device."""
         self.xknx.task_registry.remove_task(self._auto_stop_task)
-        self._auto_stop_telegram = None
-        self._updown_telegrams.clear()
+        self._auto_stop_pending_telegrams = 0
         self.xknx.task_registry.remove_task(self._periodic_update_task)
 
     async def set_down(self) -> None:
         """Move cover down."""
         if self.updown.writable:
-            self._send_updown(RemoteValueUpDown.Direction.DOWN)
+            self.updown.down()
             self._travel_direction_tilt = None
             self._start_position_update(
                 target_position=self.travelcalculator.position_closed
@@ -192,7 +185,7 @@ class Cover(Device):
     async def set_up(self) -> None:
         """Move cover up."""
         if self.updown.writable:
-            self._send_updown(RemoteValueUpDown.Direction.UP)
+            self.updown.up()
             self._travel_direction_tilt = None
             self._start_position_update(
                 target_position=self.travelcalculator.position_open
@@ -239,9 +232,9 @@ class Cover(Device):
         current_position = self.travelcalculator.current_position()
         if current_position is None:
             if position == self.travelcalculator.position_open:
-                self._send_updown(RemoteValueUpDown.Direction.UP)
+                self.updown.up()
             elif position == self.travelcalculator.position_closed:
-                self._send_updown(RemoteValueUpDown.Direction.DOWN)
+                self.updown.down()
             else:
                 logger.warning(
                     "Current position unknown. Initialize cover by moving to end position."
@@ -250,25 +243,15 @@ class Cover(Device):
             self._start_position_update(target_position=position)
             return
         if position < current_position:
-            telegram = self._send_updown(RemoteValueUpDown.Direction.UP)
+            self.updown.up()
         elif position > current_position:
-            telegram = self._send_updown(RemoteValueUpDown.Direction.DOWN)
+            self.updown.down()
         else:
             return  # already in position
         self._start_position_update(target_position=position)
         if self.supports_stop:
             # If device does not support positioning, we stop the device when position is reached
-            self._start_auto_stopper(current_position, position, telegram)
-
-    def _send_updown(self, direction: RemoteValueUpDown.Direction) -> Telegram | None:
-        """Send an up/down telegram and remember it until it is processed."""
-        telegram = self.updown.send_raw(self.updown.to_knx(direction))
-        if telegram is not None:
-            self._updown_telegrams.append(telegram)
-            # telegrams that were never sent (eg. while disconnected) are only
-            # removed when a later one is processed - don't collect them endlessly
-            del self._updown_telegrams[: -self._UPDOWN_TELEGRAMS_MAX]
-        return telegram
+            self._start_auto_stopper(current_position, position)
 
     def _start_position_update(self, target_position: int) -> None:
         """Start the travel calculator and run device callbacks."""
@@ -294,13 +277,8 @@ class Cover(Device):
         self._periodic_update_task.cancel()
         self.after_update()
 
-    def _start_auto_stopper(
-        self,
-        current_position: int,
-        target_position: int,
-        updown_telegram: Telegram | None,
-    ) -> None:
-        """Start or restart the auto stopper task for the sent `updown_telegram`."""
+    def _start_auto_stopper(self, current_position: int, target_position: int) -> None:
+        """Start or restart the auto stopper task."""
         # Unless traveling to fully open or fully closed state, send stop command
         if target_position in (
             self.travelcalculator.position_open,
@@ -311,52 +289,25 @@ class Cover(Device):
         stop_in_seconds = self.travelcalculator.calculate_travel_time(
             from_position=current_position, to_position=target_position
         )
+        if self._auto_stop_task.done():
+            # only count telegrams of the running auto stopper - telegrams of a
+            # previous one may never have been processed (eg. not sent while disconnected)
+            self._auto_stop_pending_telegrams = 0
         self._auto_stop_task.wait_before_start = stop_in_seconds
         self.xknx.task_registry.start_task(self._auto_stop_task)
-        self._auto_stop_telegram = updown_telegram
+        # each call sends one up/down telegram - count them all so that processing
+        # a previous one doesn't cancel the auto stopper restarted by a later call
+        self._auto_stop_pending_telegrams += 1
 
     async def _auto_stop(self) -> None:
         """Stop the cover when the auto stopper has elapsed."""
-        self._auto_stop_telegram = None
+        self._auto_stop_pending_telegrams = 0
         await self.stop()
 
     def _cancel_auto_stopper(self) -> None:
         """Cancel the auto stopper task."""
         self._auto_stop_task.cancel()
-        self._auto_stop_telegram = None
-
-    def _updown_keeps_auto_stopper(self, telegram: GroupValueTelegram) -> bool:
-        """
-        Return if a processed up/down telegram shall not cancel the auto stopper.
-
-        This is the telegram the auto stopper was started for and every up/down
-        telegram this device sent before it - eg. of a previous `set_position()` or
-        `set_up()` call that was still queued. Any other up/down telegram - from
-        the bus, or sent by this device later - is a new command.
-        """
-        own_index = next(
-            (
-                index
-                for index, own_telegram in enumerate(self._updown_telegrams)
-                if own_telegram is telegram
-            ),
-            None,
-        )
-        if own_index is None:
-            return False
-        # telegrams are processed in the order they were sent - the ones sent
-        # before this one that are still here were never sent to the bus
-        del self._updown_telegrams[: own_index + 1]
-        if self._auto_stop_telegram is None:
-            return False
-        if telegram is self._auto_stop_telegram:
-            self._auto_stop_telegram = None
-            return True
-        # sent before the telegram of the auto stopper if that is still to be processed
-        return any(
-            own_telegram is self._auto_stop_telegram
-            for own_telegram in self._updown_telegrams
-        )
+        self._auto_stop_pending_telegrams = 0
 
     def _target_position_from_rv(self, new_target_postion: int) -> None:
         """Update the target position from RemoteValue (Callback)."""
@@ -403,7 +354,13 @@ class Cover(Device):
         """Process incoming and outgoing GROUP WRITE telegram."""
         # call after_update to account for travelcalculator changes
         if self.updown.process(telegram):
-            if not self._updown_keeps_auto_stopper(telegram):
+            if (
+                self._auto_stop_pending_telegrams > 0
+                and telegram.direction is TelegramDirection.OUTGOING
+            ):
+                # Don't cancel auto stopper if we initiated the up/down telegram for it
+                self._auto_stop_pending_telegrams -= 1
+            else:
                 self._cancel_auto_stopper()
             if (
                 not self.is_opening()

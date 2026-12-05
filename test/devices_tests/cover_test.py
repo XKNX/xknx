@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from xknx import XKNX
 from xknx.devices import Cover
 from xknx.dpt import DPTArray, DPTBinary
-from xknx.telegram import GroupAddress, Telegram
+from xknx.telegram import GroupAddress, Telegram, TelegramDirection
 from xknx.telegram.apci import GroupValueRead, GroupValueWrite
 
 from ..conftest import EventLoopClockAdvancer
@@ -1030,8 +1030,7 @@ class TestCover:
             cover.process(telegram_1)
             cover.process(telegram_2)
             assert not cover._auto_stop_task.done()
-            assert cover._auto_stop_telegram is None
-            assert not cover._updown_telegrams
+            assert cover._auto_stop_pending_telegrams == 0
 
             await time_travel(6)
             mock_time.return_value = 1517000007.0
@@ -1048,14 +1047,16 @@ class TestCover:
             await cover.set_position(50)
             _ = xknx.telegrams.get_nowait()
             assert not cover._auto_stop_task.done()
+            assert cover._auto_stop_pending_telegrams == 1
             cover.process(
                 Telegram(
                     destination_address=GroupAddress("1/2/1"),
+                    direction=TelegramDirection.INCOMING,
                     payload=GroupValueWrite(DPTBinary(False)),
                 )
             )
             assert cover._auto_stop_task.done()
-            assert cover._auto_stop_telegram is None
+            assert cover._auto_stop_pending_telegrams == 0
 
     async def test_auto_stop_unsent_telegrams(
         self, time_travel: EventLoopClockAdvancer
@@ -1070,101 +1071,56 @@ class TestCover:
             travel_time_down=10,
             travel_time_up=10,
         )
-
-        def drop_telegrams() -> None:
-            """Remove queued telegrams without processing them - like not sent ones."""
-            while not xknx.telegrams.empty():
-                _ = xknx.telegrams.get_nowait()
-
+        up_telegram = Telegram(
+            destination_address=GroupAddress("1/2/1"),
+            payload=GroupValueWrite(DPTBinary(False)),
+        )
         with patch("time.time") as mock_time:
             mock_time.return_value = 1517000000.0
             await cover.set_position(0)
-            drop_telegrams()
+            _ = xknx.telegrams.get_nowait()
 
             # telegrams are not sent (eg. disconnected) - so never processed
             await cover.set_position(20)
             await cover.set_position(30)
             await cover.set_position(40)
-            drop_telegrams()
+            assert cover._auto_stop_pending_telegrams == 3
+            while not xknx.telegrams.empty():
+                _ = xknx.telegrams.get_nowait()
             # the auto stopper elapses - its stop telegram is not processed either
             await time_travel(4)
             mock_time.return_value = 1517000004.0
             assert xknx.telegrams.qsize() == 1
-            drop_telegrams()
+            _ = xknx.telegrams.get_nowait()
             assert cover._auto_stop_task.done()
-            assert cover._auto_stop_telegram is None
+            assert cover._auto_stop_pending_telegrams == 0
 
             # a later run only waits for its own telegram
             await cover.set_position(80)
+            assert cover._auto_stop_pending_telegrams == 1
             cover.process(xknx.telegrams.get_nowait())
+            assert cover._auto_stop_pending_telegrams == 0
             assert not cover._auto_stop_task.done()
-            assert not cover._updown_telegrams
-            # an up/down telegram sent by the cover itself afterwards cancels it
-            await cover.set_up()
-            cover.process(xknx.telegrams.get_nowait())
+            # an up/down telegram sent by xknx itself (eg. `set_up()`) cancels it
+            cover.process(up_telegram)
             assert cover._auto_stop_task.done()
 
-            # the telegram of a set_position() is lost while the auto stopper
-            # keeps running for a following one
-            mock_time.return_value = 1517000005.0
-            cover.travelcalculator.set_position(50)
+            # stale count while the auto stopper is still running
             await cover.set_position(60)
-            drop_telegrams()
-            await cover.set_position(70)
-            cover.process(xknx.telegrams.get_nowait())
-            assert not cover._auto_stop_task.done()
-            # set_up() is a new command - not the lost telegram
-            await cover.set_up()
-            cover.process(xknx.telegrams.get_nowait())
+            await cover.set_position(50)
+            while not xknx.telegrams.empty():
+                _ = xknx.telegrams.get_nowait()
+            assert cover._auto_stop_pending_telegrams == 2
+            # a telegram from the bus is never one of ours
+            cover.process(
+                Telegram(
+                    destination_address=GroupAddress("1/2/1"),
+                    direction=TelegramDirection.INCOMING,
+                    payload=GroupValueWrite(DPTBinary(False)),
+                )
+            )
             assert cover._auto_stop_task.done()
-
-            # the telegram the auto stopper was started for is lost
-            cover.travelcalculator.set_position(50)
-            await cover.set_position(60)
-            drop_telegrams()
-            assert not cover._auto_stop_task.done()
-            await cover.set_up()
-            cover.process(xknx.telegrams.get_nowait())
-            assert cover._auto_stop_task.done()
-            assert not cover._updown_telegrams
-
-            # telegrams that are never processed are not collected endlessly
-            for _ in range(Cover._UPDOWN_TELEGRAMS_MAX + 5):
-                await cover.set_down()
-            drop_telegrams()
-            assert len(cover._updown_telegrams) == Cover._UPDOWN_TELEGRAMS_MAX
-            xknx.devices.async_add(cover)
-            xknx.devices.async_remove(cover)
-            assert not cover._updown_telegrams
-
-    async def test_auto_stop_set_up_before_set_position(self) -> None:
-        """Test a queued up/down telegram sent before set_position() doesn't cancel its auto stopper."""
-        xknx = XKNX()
-        cover = Cover(
-            xknx,
-            name="TestCoverAutoStop",
-            group_address_long="1/2/1",
-            group_address_stop="1/2/2",
-            travel_time_down=10,
-            travel_time_up=10,
-        )
-        with patch("time.time") as mock_time:
-            mock_time.return_value = 1517000000.0
-            cover.travelcalculator.set_position(50)
-            # both telegrams are queued before the first one is processed
-            await cover.set_up()
-            await cover.set_position(70)
-            assert xknx.telegrams.qsize() == 2
-            cover.process(xknx.telegrams.get_nowait())
-            assert not cover._auto_stop_task.done()
-            cover.process(xknx.telegrams.get_nowait())
-            assert not cover._auto_stop_task.done()
-            assert cover._auto_stop_telegram is None
-
-            # set_position() to an end position doesn't use the auto stopper
-            await cover.set_position(100)
-            cover.process(xknx.telegrams.get_nowait())
-            assert cover._auto_stop_task.done()
+            assert cover._auto_stop_pending_telegrams == 0
 
     async def test_periodic_update(self, time_travel: EventLoopClockAdvancer) -> None:
         """Test periodic update functionality."""

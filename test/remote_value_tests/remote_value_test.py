@@ -293,23 +293,6 @@ class TestRemoteValue:
         remote_value_dpt.value = 3.3
         remote_value_dpt.process(telegram)
 
-    async def test_send_raw_returns_telegram(self) -> None:
-        """Test send_raw returns the queued telegram or None without a group address."""
-        xknx = XKNX()
-        remote_value = RemoteValueSwitch(xknx, group_address="1/2/3")
-        telegram = remote_value.send_raw(DPTBinary(1))
-        assert telegram is not None
-        assert xknx.telegrams.qsize() == 1
-        assert xknx.telegrams.get_nowait() is telegram
-        assert telegram == Telegram(
-            destination_address=GroupAddress("1/2/3"),
-            payload=GroupValueWrite(DPTBinary(1)),
-        )
-
-        state_only = RemoteValueSwitch(xknx, group_address_state="1/2/4")
-        assert state_only.send_raw(DPTBinary(1)) is None
-        assert xknx.telegrams.qsize() == 0
-
     def test_pre_decoded_telegram(self) -> None:
         """Test if pre-decoded Telegram is processed."""
         xknx = XKNX()

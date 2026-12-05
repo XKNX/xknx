@@ -260,15 +260,8 @@ class RemoteValue(ABC, Generic[ValueT]):
                 self.after_update_cb(decoded_payload)
         return True
 
-    def send_raw(
-        self, payload: DPTArray | DPTBinary, response: bool = False
-    ) -> Telegram | None:
-        """
-        Send payload as telegram to KNX bus.
-
-        Returns the queued telegram - the same object is passed to the devices
-        when it was sent - or `None` if there is no group address to send to.
-        """
+    def send_raw(self, payload: DPTArray | DPTBinary, response: bool = False) -> None:
+        """Send payload as telegram to KNX bus."""
         if self.group_address is None:
             logger.warning(
                 "Attempted to set payload for non-writable device: %s - %s (payload: %s)",
@@ -276,7 +269,7 @@ class RemoteValue(ABC, Generic[ValueT]):
                 self.feature_name,
                 payload,
             )
-            return None
+            return
         telegram = Telegram(
             destination_address=self.group_address,
             payload=(
@@ -285,7 +278,6 @@ class RemoteValue(ABC, Generic[ValueT]):
             source_address=self.xknx.current_address,
         )
         self.xknx.telegrams.put_nowait(telegram)
-        return telegram
 
     def set(self, value: ValueT, response: bool = False) -> None:
         """Set new value."""

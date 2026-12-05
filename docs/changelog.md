@@ -30,7 +30,7 @@ nav_order: 2
 
 ### Devices
 
-- Cover: an up/down telegram of an earlier `set_position()`, `set_up()` or `set_down()` call that is still queued no longer cancels the auto stopper of a following `set_position()` (the cover drove to the end position instead of stopping at the requested position). The cover identifies the up/down telegrams it sent itself: one sent after the `set_position()` call or received from the bus cancels the auto stopper, also when the telegram of `set_position()` was never sent.
+- Cover: a second `set_position()` while the up/down telegram of a previous one is still queued no longer cancels the auto stopper (the cover drove to the end position instead of stopping at the requested position). An up/down telegram received from the bus always cancels the auto stopper, also while an up/down telegram of `set_position()` is still queued or was never sent.
 - Cover: `TravelCalculator` no longer raises `ZeroDivisionError` for a cover configured with travel time `0` - the target position is reached immediately.
 - Climate: `RemoteValueSetpointShift` rounds to the nearest `setpoint_shift_step` instead of truncating (`0.3` K at step `0.1` was sent as `0.2` K) and decoded values are rounded to the precision of the step (`0.3` instead of `0.30000000000000004`). **Behaviour change**
 - Climate: `ClimateMode.set_operation_mode()` / `set_controller_mode()` skip a controller status RemoteValue (`group_address_controller_status`) whose value isn't known yet (logged as warning) instead of raising `ConversionError` after the other RemoteValues were partially written. If none of the remaining RemoteValues supports the mode, `ConversionError` is raised before anything is sent and the mode is left unchanged. `operation_modes` / `controller_modes` keep a deterministic order.
@@ -43,7 +43,6 @@ nav_order: 2
 ### Internal
 
 - Comment `ResourceDevicePropertyId.PID_PROGMODE` with its Property Datatype PDT_BITSET8 instead of PDT_GENERIC_01 (KNX v01.10.01 - Resources 03.05.01 - §4.3.5).
-- `RemoteValue.send_raw()` returns the queued `Telegram` (or `None` if there is no group address to send to). The same object is passed to the devices when it was sent.
 - The `DPTErrorClassSystem` docstring notes that a device may report a `PID_ERROR_CODE` this enum does not define yet (KNX v01.10.01 - Resources 03.05.01 - §4.2.28), so a reader should fall back to the raw number on `ConversionError`.
 
 # 4.1.1 Tunnel robustness 2026-11-05
