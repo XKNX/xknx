@@ -8,6 +8,10 @@ nav_order: 2
 
 # Unreleased changes
 
+### Breaking changes
+
+- A `P2PConnection` is closed after a transport layer error or a send error (see Management below). A caller that went on using the connection after a `ManagementConnectionError` gets `ManagementConnectionRefused` now and has to open a new connection. A NAK of a sent telegram no longer raises at once; the telegram is repeated, and only a NAK after the last repetition raises.
+
 ### Protocol
 
 - Decode and serialize negative `FunctionPropertyStateResponse` messages without return code and data (KNX v02.01.01 - Application Layer 03.03.07 - §3.4.7.3). A missing return code is represented as `None`, distinct from success (`0`).
@@ -27,6 +31,17 @@ nav_order: 2
 
 - Add `dmp_prog_mode_switch_r_co(conn, mode, verify=False)` and `dm_prog_mode_switch(xknx, individual_address, mode, verify=False)` to `xknx.management.procedures` - KNX v02.01.02 - Management Procedures 03.05.02 - §3.13 DM_ProgMode_Switch, switching the Programming Mode of a device at memory 60h (Realisation Type 2) on or off, on an already-open connection or opening and closing its own.
 - Add the helpers `prog_mode_property_switch_conn(conn, mode, verify=False)`, which switches the Programming Mode through the Device Object's `PID_PROGMODE` (Realisation Type 1), and `prog_mode_switch(xknx, individual_address, mode, verify=False)`, which picks memory 60h or `PID_PROGMODE` by the device's mask version. Both are not in the spec.
+- `P2PConnection` follows the client state machine of Style 3 of KNX v01.02.03 - Transport Layer 03.03.04 - §5.4.3 as amended by KNX v02 - TL Style 3 asymmetry removal AN210 - §2.2.1. A transport layer error closes the connection with action A6 of §5.3 - a T_Disconnect is sent to the device - instead of leaving it open:
+  - no ACK after the last repetition (E18, still `ManagementConnectionTimeout`) or a NAK after the last repetition (E13);
+  - a NAK of the next telegram while no telegram awaits an acknowledgement (E12 and E13 in OPEN_IDLE), which fails a `request()` waiting for its response with `ManagementConnectionError`;
+  - an error while sending a telegram: a `CommunicationError` of the interface, and with `wait_for_ack=False` also a missing L_Data.con, which escaped as `ConfirmationError` before. The connection used to stay open with the sequence number already used, so the next telegram went out with one the device didn't expect.
+
+  Afterwards `send_data()` and `request()` raise `ManagementConnectionRefused`, and `disconnect()` only unregisters the connection without raising, so the error that closed it is the one the caller sees. `send_data()` and `disconnect()` return only once the T_Disconnect was sent, so the T_Connect of an immediate reconnect can not overtake it.
+- `P2PConnection` ignores a late or duplicate ACK: an ACK or NAK of another sequence number while a telegram awaits its ACK (E09, E11) and an ACK while none does (E08, E09 in OPEN_IDLE), e.g. the device acknowledging both transmissions of a telegram repeated after the acknowledge timeout. Before, an ACK of another sequence number raised `ManagementConnectionError`, and two ACKs back to back raised `InvalidStateError` in `process()`.
+- `P2PConnection.send_data()` repeats a telegram the device NAKs (E12, action A9) - sharing the `MANAGEMENT_MAX_REPETITIONS` repetitions with the ACK timeout - instead of raising at once.
+- `P2PConnection.send_data()` repeats a telegram the interface didn't confirm (no L_Data.con) like one without an ACK, instead of raising `ManagementConnectionError` at once: the local confirmation of a T_Data_Connected changes nothing in OPEN_WAIT (E22, action A0), only the acknowledge timeout repeats it (E17). An ACK or NAK the device sent meanwhile is taken. A telegram still not confirmed after the last repetition closes the connection like a missing ACK (E18, `ManagementConnectionTimeout`).
+- A T_Disconnect from the device (E02) ends a wait for an ACK at once with `ManagementConnectionRefused` - before, only the wait for the response was ended, and a pending `send_data()` kept repeating its telegram to the disconnected device until it raised `ManagementConnectionTimeout` after 12 seconds. Without a waiting request the error is no longer reported as "Future exception was never retrieved". Telegrams the device sends after the connection was closed are ignored instead of being acknowledged.
+- A T_Connect from the device of an open connection is ignored (E00, action A0) instead of being answered with a T_Disconnect while the connection stayed open.
 
 ### Devices
 
