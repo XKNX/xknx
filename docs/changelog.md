@@ -16,7 +16,6 @@ nav_order: 2
 ### DPT
 
 - Add DPT 20.011 (`DPTErrorClassSystem`, value_type `"error_class_system"`) for the `ErrorClassSystem` enum of `xknx.dpt.dpt_20` - KNX v02.02.01 - Datapoint Types 03.07.02 - §3.21, the system error classes 0 "no fault" to 18. It is the Datapoint Type of `PID_ERROR_CODE` (KNX v01.10.01 - Resources 03.05.01 - §4.2.28).
-- DPT 7.xxx and DPT 8.xxx `to_knx()` round to the DPT's resolution instead of truncating - eg. DPT 7.003 `19` ms was sent as `10` ms, DPT 8.010 `0.29` % as `0.28` % (resolution 0,01 % - KNX v02.02.01 - Datapoint Types 03.07.02 - §3.9.1). DPT 225.001 `time_period` is rounded to 100 ms accordingly. **Behaviour change**
 - DPT 14.xxx `to_knx()` raises `ConversionError` instead of `OverflowError` for values too large for a 4 octet float (eg. `1e39`).
 
 ### Connection
