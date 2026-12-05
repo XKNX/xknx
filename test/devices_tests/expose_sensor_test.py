@@ -814,7 +814,23 @@ class TestExposeSensor:
         await expose_sensor.set(False)
         assert xknx.telegrams.qsize() == 1
 
-        xknx.task_registry.remove_task(expose_sensor._cooldown_task)
+        # starting the tasks keeps the running cooldown and its pending value
+        xknx.connection_manager.connection_state_changed(XknxConnectionState.CONNECTED)
+        cooldown_task = expose_sensor._cooldown_task
+        xknx.devices.async_add(expose_sensor)
+        expose_sensor.async_start_tasks()
+        assert expose_sensor._cooldown_task is cooldown_task
+        assert not cooldown_task.done()
+        assert expose_sensor._periodic_send_task is not None
+        expose_sensor.process(xknx.telegrams.get_nowait())
+        await time_travel(2)
+        assert xknx.telegrams.qsize() == 1
+        assert xknx.telegrams.get_nowait() == Telegram(
+            destination_address=GroupAddress("1/2/3"),
+            payload=GroupValueWrite(DPTBinary(False)),
+        )
+
+        xknx.devices.async_remove(expose_sensor)
 
     async def test_periodic_send_local_value(
         self,

@@ -268,8 +268,17 @@ class ClimateMode(Device):
         self._set_internal_operation_mode(operation_mode)
 
     def _any_binary_operation_mode_on(self) -> bool:
-        """Return if a binary operation mode object is on."""
-        return any(rv.value is not None for rv in self._iter_binary_operation_modes())
+        """
+        Return if a binary operation mode object other than Standby is on.
+
+        The Standby object is left out: its value may be outdated when it is only
+        written to, and it being on means Standby just like all objects being off.
+        """
+        return any(
+            rv.value is not None
+            for rv in self._iter_binary_operation_modes()
+            if rv is not self.remote_value_operation_mode_standby
+        )
 
     def _binary_operation_modes_off(self) -> None:
         """Set Standby if all binary operation mode objects are still off."""

@@ -600,6 +600,37 @@ class TestClimate:
         assert climate_mode.operation_mode == HVACOperationMode.COMFORT
         after_update_callback.assert_called_once()
 
+    async def test_binary_operation_modes_outdated_standby_object(
+        self, time_travel: EventLoopClockAdvancer
+    ) -> None:
+        """Test a Standby object that was not switched off doesn't keep Standby from being set."""
+        xknx = XKNX()
+        climate_mode = ClimateMode(
+            xknx,
+            name="TestClimate",
+            group_address_operation_mode_comfort="1/2/5",
+            group_address_operation_mode_economy="1/2/6",
+            group_address_operation_mode_standby="1/2/8",
+        )
+        await climate_mode.set_operation_mode(HVACOperationMode.STANDBY)
+        while not xknx.telegrams.empty():
+            climate_mode.process(xknx.telegrams.get_nowait())
+        assert (
+            climate_mode.remote_value_operation_mode_standby.value
+            == HVACOperationMode.STANDBY
+        )
+        # another device switches Comfort on and off - without switching Standby off
+        for value in (True, False):
+            climate_mode.process(
+                Telegram(
+                    destination_address=GroupAddress("1/2/5"),
+                    payload=GroupValueWrite(DPTBinary(value)),
+                )
+            )
+        assert climate_mode.operation_mode == HVACOperationMode.COMFORT
+        await time_travel(ClimateMode.DEBOUNCE_TIMEOUT)
+        assert climate_mode.operation_mode == HVACOperationMode.STANDBY
+
     @pytest.mark.parametrize(
         "restored_mode",
         [

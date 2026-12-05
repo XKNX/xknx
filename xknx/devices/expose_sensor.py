@@ -111,8 +111,14 @@ class ExposeSensor(Device):
 
     def async_start_tasks(self) -> None:
         """Start async background tasks of device."""
-        # start from scratch to apply the current `cooldown` and `periodic_send`
-        self.async_remove_tasks()
+        # recreate the tasks to apply the current `cooldown` and `periodic_send`
+        if self._periodic_send_task is not None:
+            self.xknx.task_registry.remove_task(self._periodic_send_task)
+            self._periodic_send_task = None
+        if self._cooldown_task is not None and self._cooldown_task.done():
+            # a running cooldown is kept - it may have a value to send
+            self.xknx.task_registry.remove_task(self._cooldown_task)
+            self._cooldown_task = None
         if self.periodic_send > 0:
             self._periodic_send_task = Task(
                 name=f"expose_sensor.periodic_send_{id(self)}",
