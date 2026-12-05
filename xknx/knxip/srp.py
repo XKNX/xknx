@@ -28,11 +28,16 @@ class SRP:
 
     def __init__(
         self,
-        srp_type: SearchRequestParameterType,
+        srp_type: SearchRequestParameterType | int,
         mandatory: bool = True,
         data: bytes = b"",
     ) -> None:
-        """Initialize a SRP."""
+        """
+        Initialize a SRP.
+
+        A type code xknx doesn't know is kept as int: a server ignores such an SRP
+        unless its mandatory bit is set - KNX v01.06.02 - Core 03.08.02 - §7.6.3.3.1.
+        """
         self.type = srp_type
         self.mandatory = mandatory
         self.data = data
@@ -52,6 +57,8 @@ class SRP:
             if len(self.data) % 2:
                 self.data += bytes([0])
             self.payload_size = SRP.SRP_HEADER_SIZE + len(self.data)
+        else:
+            self.payload_size = SRP.SRP_HEADER_SIZE + len(self.data)
 
     def validate_payload_length(self, size: int) -> None:
         """Validate the length of the payload."""
@@ -61,6 +68,15 @@ class SRP:
                 expected_size=size,
                 srp_type=self.type,
             )
+
+    @property
+    def type_code(self) -> int:
+        """Return the type code."""
+        return (
+            self.type.value
+            if isinstance(self.type, SearchRequestParameterType)
+            else self.type
+        )
 
     def __len__(self) -> int:
         """Get the payload length."""
@@ -72,10 +88,7 @@ class SRP:
             bytes(
                 [
                     self.payload_size,
-                    (
-                        self.mandatory << SRP.MANDATORY_BIT_INDEX
-                        | self.type.value & SRP.MANDATORY_BIT_INDEX
-                    ),
+                    (self.mandatory << SRP.MANDATORY_BIT_INDEX | self.type_code & 0x7F),
                 ]
             )
             + self.data
@@ -91,8 +104,13 @@ class SRP:
         if size > len(data):
             raise CouldNotParseKNXIP("SRP is larger than actual data size.")
 
+        srp_type: SearchRequestParameterType | int
+        try:
+            srp_type = SearchRequestParameterType(data[1] & 0x7F)
+        except ValueError:
+            srp_type = data[1] & 0x7F
         return SRP(
-            srp_type=SearchRequestParameterType(data[1] & 0x7F),
+            srp_type=srp_type,
             mandatory=bool(data[1] >> SRP.MANDATORY_BIT_INDEX),
             data=data[2:size],
         )
