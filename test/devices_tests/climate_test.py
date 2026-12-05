@@ -657,15 +657,88 @@ class TestClimate:
         await time_travel(ClimateMode.DEBOUNCE_TIMEOUT)
         assert climate_mode.operation_mode == HVACOperationMode.COMFORT
 
-    async def test_binary_operation_modes_off_with_combined_object(self) -> None:
-        """Test a binary operation mode object switched off is ignored when DPT 20.102 is used."""
+    @pytest.mark.parametrize(
+        ("combined_addresses", "expected_mode"),
+        [
+            # readable combined objects report the operation mode themselves
+            (
+                {
+                    "group_address_operation_mode": "1/2/4",
+                    "group_address_operation_mode_state": "1/2/8",
+                },
+                HVACOperationMode.COMFORT,
+            ),
+            (
+                {"group_address_operation_mode_state": "1/2/8"},
+                HVACOperationMode.COMFORT,
+            ),
+            (
+                {"group_address_controller_status_state": "1/2/8"},
+                HVACOperationMode.COMFORT,
+            ),
+            # write-only or passive-only combined objects never report Standby
+            (
+                {"group_address_operation_mode": "1/2/4"},
+                HVACOperationMode.STANDBY,
+            ),
+            (
+                {"group_address_operation_mode": [None, "1/2/4"]},
+                HVACOperationMode.STANDBY,
+            ),
+            (
+                {"group_address_controller_status": "1/2/4"},
+                HVACOperationMode.STANDBY,
+            ),
+        ],
+    )
+    async def test_binary_operation_modes_off_with_combined_object(
+        self,
+        time_travel: EventLoopClockAdvancer,
+        combined_addresses: dict[str, Any],
+        expected_mode: HVACOperationMode,
+    ) -> None:
+        """Test binary operation mode objects switched off next to a combined object."""
         xknx = XKNX()
+        climate_mode = ClimateMode(
+            xknx,
+            name="TestClimate",
+            group_address_operation_mode_comfort="1/2/5",
+            group_address_operation_mode_economy="1/2/6",
+            group_address_operation_mode_protection="1/2/7",
+            **combined_addresses,
+        )
+        climate_mode.process(
+            Telegram(
+                destination_address=GroupAddress("1/2/5"),
+                payload=GroupValueWrite(DPTBinary(True)),
+            )
+        )
+        assert climate_mode.operation_mode == HVACOperationMode.COMFORT
+        for group_address in ("1/2/5", "1/2/6", "1/2/7"):
+            climate_mode.process(
+                Telegram(
+                    destination_address=GroupAddress(group_address),
+                    payload=GroupValueResponse(DPTBinary(False)),
+                )
+            )
+        await time_travel(ClimateMode.DEBOUNCE_TIMEOUT)
+        assert climate_mode.operation_mode == expected_mode
+
+    async def test_binary_operation_modes_with_write_only_combined_object(
+        self, time_travel: EventLoopClockAdvancer
+    ) -> None:
+        """Test a write-only DPT 20.102 object next to binary operation mode objects."""
+        xknx = XKNX()
+        after_update_callback = Mock()
         climate_mode = ClimateMode(
             xknx,
             name="TestClimate",
             group_address_operation_mode="1/2/4",
             group_address_operation_mode_comfort="1/2/5",
+            group_address_operation_mode_economy="1/2/6",
+            device_updated_cb=after_update_callback,
         )
+        # a mode written to the combined object by another device
         climate_mode.process(
             Telegram(
                 destination_address=GroupAddress("1/2/4"),
@@ -673,13 +746,26 @@ class TestClimate:
             )
         )
         assert climate_mode.operation_mode == HVACOperationMode.ECONOMY
+        # an inactive mode switched off is ignored
         climate_mode.process(
             Telegram(
                 destination_address=GroupAddress("1/2/5"),
                 payload=GroupValueWrite(DPTBinary(False)),
             )
         )
+        await time_travel(ClimateMode.DEBOUNCE_TIMEOUT)
         assert climate_mode.operation_mode == HVACOperationMode.ECONOMY
+        after_update_callback.reset_mock()
+
+        # own writes: no Standby in between, modes without binary object are kept
+        for operation_mode in (HVACOperationMode.COMFORT, HVACOperationMode.AUTO):
+            await climate_mode.set_operation_mode(operation_mode)
+            assert xknx.telegrams.qsize() == 3
+            while not xknx.telegrams.empty():
+                climate_mode.process(xknx.telegrams.get_nowait())
+            await time_travel(ClimateMode.DEBOUNCE_TIMEOUT)
+            assert climate_mode.operation_mode == operation_mode
+        assert after_update_callback.call_count == 2
 
     def test_gather_modes_order(self) -> None:
         """Test gathered modes keep the order of the RemoteValues and their DPTs."""

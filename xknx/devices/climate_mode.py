@@ -241,17 +241,19 @@ class ClimateMode(Device):
         Set internal value of operation mode from a binary operation mode object.
 
         `operation_mode` is `None` when the object for `binary_mode` was switched off.
-        When no other binary operation mode object is on and the binary objects are
-        the only source of the operation mode, this means Standby. It is set after
+        When no other binary operation mode object is on and no combined object
+        (operation mode or controller status) with a state address reports the
+        operation mode, this means Standby. It is set after
         `DEBOUNCE_TIMEOUT` so no transient Standby is reported when the object of
         the new mode is switched on after the one of the previous mode was switched off.
         """
         if operation_mode is None:
             if (
-                self.remote_value_operation_mode.initialized
-                or self.remote_value_controller_status.initialized
+                self.remote_value_operation_mode.readable
+                or self.remote_value_controller_status.readable
             ):
-                # a combined object is the source of the operation mode
+                # a combined object reports the operation mode. One without a
+                # state address is only written to - it would never report Standby
                 return
             if binary_mode != self.operation_mode:
                 # an inactive mode was switched off - eg. the previous mode after

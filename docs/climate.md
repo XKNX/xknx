@@ -57,7 +57,7 @@ Climate are representations of KNX HVAC/Climate controls.
 - `controller_modes` Overrides the supported controller modes.
 - `device_updated_cb` Callback for each update.
 
-**Note:** `group_address_operation_mode_protection` / `group_address_operation_mode_economy` / `group_address_operation_mode_comfort` / `group_address_operation_mode_standby` are not necessary if `group_address_operation_mode` was specified. When one of these is set `True`, the others will be set `False`. When one of these is set `Standby`, `Comfort`, `Building Protection` and `Economy` will be set as supported. When all of them are `False` and neither `group_address_operation_mode` nor `group_address_controller_status` is used, `Standby` is set - after a short debounce time (`ClimateMode.DEBOUNCE_TIMEOUT`, 0.2 seconds), so switching from one mode to another doesn't report `Standby` in between.
+**Note:** `group_address_operation_mode_protection` / `group_address_operation_mode_economy` / `group_address_operation_mode_comfort` / `group_address_operation_mode_standby` are not necessary if `group_address_operation_mode` was specified. When one of these is set `True`, the others will be set `False`. When one of these is set `Standby`, `Comfort`, `Building Protection` and `Economy` will be set as supported. When all of them are `False` and neither `group_address_operation_mode_state` nor `group_address_controller_status_state` is used to read the operation mode, `Standby` is set - after a short debounce time (`ClimateMode.DEBOUNCE_TIMEOUT`, 0.2 seconds), so switching from one mode to another doesn't report `Standby` in between.
 If only a subset of operation modes shall be used a list of supported modes may be passed to `operation_modes`.
 
 ```python
