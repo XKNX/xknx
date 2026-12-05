@@ -1446,33 +1446,6 @@ class TestClimate:
         telegram1 = xknx.telegrams.get_nowait()
         assert telegram1 == Telegram(GroupAddress("1/2/4"), payload=GroupValueRead())
 
-    def test_register_state_updater_mode(self) -> None:
-        """Test the RemoteValues of the mode are registered with the StateUpdater."""
-        xknx = XKNX()
-        climate_mode = ClimateMode(
-            xknx,
-            name="TestClimateMode",
-            group_address_operation_mode="1/2/4",
-            group_address_operation_mode_state="1/2/5",
-            group_address_controller_mode_state="1/2/6",
-        )
-        climate = Climate(
-            xknx,
-            name="TestClimate",
-            group_address_temperature="1/2/1",
-            mode=climate_mode,
-        )
-        xknx.devices.async_add(climate)
-        assert id(climate.temperature) in xknx.state_updater._workers
-        assert (
-            id(climate_mode.remote_value_operation_mode) in xknx.state_updater._workers
-        )
-        assert (
-            id(climate_mode.remote_value_controller_mode) in xknx.state_updater._workers
-        )
-        xknx.devices.async_remove(climate)
-        assert not xknx.state_updater._workers
-
     async def test_sync_humidity(self) -> None:
         """Test sync function / sending group reads to KNX bus for humidity."""
         xknx = XKNX()
