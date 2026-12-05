@@ -146,11 +146,8 @@ class TestRemoteValueScaling:
         with pytest.raises(ConversionError):
             inverted.to_knx(-1)
 
-    def test_to_knx_invalid_range(self) -> None:
-        """Test to_knx raises ConversionError instead of ZeroDivisionError for an empty range."""
+    def test_invalid_range(self) -> None:
+        """Test an empty range raises ConversionError on initialization."""
         xknx = XKNX()
-        remote_value = RemoteValueScaling(
-            xknx, group_address="1/2/3", range_from=50, range_to=50
-        )
         with pytest.raises(ConversionError):
-            remote_value.to_knx(50)
+            RemoteValueScaling(xknx, group_address="1/2/3", range_from=50, range_to=50)

@@ -41,7 +41,7 @@ nav_order: 2
 - ExposeSensor: `cooldown` and `periodic_send` work again after the device was removed and re-added or `xknx` was stopped and started again.
 - Light: the debouncer for individual color objects counts every switch and brightness object of the colors, so the callback isn't run after half of the colors were reported.
 - DateDevice / DateTimeDevice: `value` returns `None` (and logs on debug level) instead of raising `ValueError` for received values the DPT accepts but `datetime` can't represent - eg. February 31st for DPT 11.001 or `24:00:00` and invalid time fields for DPT 19.001.
-- `RemoteValueScaling.to_knx()` (Cover position / angle, Light brightness, Fan speed) raises `ConversionError` for values outside of `range_from`..`range_to` and for `range_from == range_to` instead of producing an invalid payload that failed later when sending.
+- `RemoteValueScaling.to_knx()` (Cover position / angle, Light brightness, Fan speed) raises `ConversionError` for values outside of `range_from`..`range_to` instead of producing an invalid payload that failed later when sending. `RemoteValueScaling` raises `ConversionError` on initialization for `range_from == range_to` instead of `ZeroDivisionError` when sending.
 
 ### Internal
 

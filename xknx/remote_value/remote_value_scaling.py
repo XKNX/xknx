@@ -34,7 +34,19 @@ class RemoteValueScaling(RemoteValue[int]):
         range_from: int = 0,
         range_to: int = 100,
     ) -> None:
-        """Initialize remote value of KNX DPT 5.001 (DPT_Scaling)."""
+        """
+        Initialize remote value of KNX DPT 5.001 (DPT_Scaling).
+
+        Raises ConversionError when `range_from` equals `range_to`.
+        """
+        if range_from == range_to:
+            raise ConversionError(
+                "Scaling range invalid - `range_from` equals `range_to`",
+                range_from=range_from,
+                range_to=range_to,
+                device_name=device_name,
+                feature_name=feature_name,
+            )
         super().__init__(
             xknx,
             group_address,
@@ -49,14 +61,6 @@ class RemoteValueScaling(RemoteValue[int]):
 
     def to_knx(self, value: float) -> DPTArray:
         """Convert value to payload. Raises ConversionError when `value` is out of range."""
-        if self.range_from == self.range_to:
-            raise ConversionError(
-                "Scaling range invalid - `range_from` equals `range_to`",
-                range_from=self.range_from,
-                range_to=self.range_to,
-                device_name=self.device_name,
-                feature_name=self.feature_name,
-            )
         if not (
             min(self.range_from, self.range_to)
             <= value
