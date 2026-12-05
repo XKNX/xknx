@@ -113,7 +113,7 @@ class ExposeSensor(Device):
         """Start async background tasks of device."""
         # start from scratch to apply the current `cooldown` and `periodic_send`
         self.async_remove_tasks()
-        if self.periodic_send and self.periodic_send > 0:
+        if self.periodic_send > 0:
             self._periodic_send_task = Task(
                 name=f"expose_sensor.periodic_send_{id(self)}",
                 target=self._periodic_send_impl,
@@ -200,7 +200,7 @@ class ExposeSensor(Device):
         device whose tasks have not been started (yet).
         """
         if self._cooldown_task is None:
-            if not (self.cooldown and self.cooldown > 0):
+            if not self.cooldown > 0:
                 return
             self._cooldown_task = Task(
                 name=f"expose_sensor.cooldown_{id(self)}",
