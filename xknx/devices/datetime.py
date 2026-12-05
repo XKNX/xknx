@@ -213,8 +213,17 @@ class DateTimeDevice(_DateTimeBase[RemoteValueDateTime]):
 
     @property
     def value(self) -> datetime.datetime | None:
-        """Return the current date/time value. None if unknown or not representable as datetime."""
+        """
+        Return the current date/time value.
+
+        None if unknown, flagged as faulty or not representable as datetime.
+        The received `KNXDateTime` is still available at `remote_value.value`.
+        """
         if self.remote_value.value is None:
+            return None
+        if self.remote_value.value.fault:
+            # the sender marks its date/time as corrupted - not usable
+            logger.debug("%s: date/time has the fault flag set", self.name)
             return None
         try:
             return self.remote_value.value.as_datetime()

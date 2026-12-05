@@ -212,6 +212,8 @@ class TestDateTime:
             (DateTimeDevice, (0x7C, 0x01, 0x07, 0x09, 0x0D, 0x0E, 0x02, 0x00)),
             # year not valid (NY)
             (DateTimeDevice, (0x7C, 0x01, 0x07, 0x09, 0x0D, 0x0E, 0x10, 0x00)),
+            # fault flag set (F) - 2026-02-28 12:00:00 otherwise
+            (DateTimeDevice, (0x7E, 0x02, 0x1C, 0x2C, 0x00, 0x00, 0x80, 0x00)),
         ],
     )
     async def test_value_not_convertible(
@@ -219,7 +221,7 @@ class TestDateTime:
         test_cls: type[DateDevice | DateTimeDevice],
         raw: tuple[int, ...],
     ) -> None:
-        """Test value is None for payloads the DPT accepts but datetime can't represent."""
+        """Test value is None for payloads the DPT accepts but that are not usable as datetime."""
         xknx = XKNX()
         test_device = test_cls(
             xknx,
