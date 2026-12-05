@@ -12,6 +12,7 @@ import struct
 from xknx.exceptions import ConversionError
 
 from .dpt import DPTNumeric
+from .helpers.raw_value import value_to_raw
 from .payload import DPTArray, DPTBinary
 
 
@@ -46,11 +47,19 @@ class DPT2ByteSigned(DPTNumeric):
 
     @classmethod
     def to_knx(cls, value: int | float) -> DPTArray:
-        """Serialize to KNX/IP raw data."""
+        """
+        Serialize to KNX/IP raw data.
+
+        `value` is encoded as the nearest multiple of `resolution`; a value
+        halfway between two is rounded away from zero. Numeric strings are accepted.
+        """
         try:
-            knx_value = int(float(value) / cls.resolution)
-            if not (cls.value_min <= knx_value <= cls.value_max):
-                raise ValueError("Value out of range")
+            knx_value = value_to_raw(
+                value,
+                resolution=cls.resolution,
+                raw_min=cls.value_min,
+                raw_max=cls.value_max,
+            )
             return DPTArray(struct.pack(cls._struct_format, knx_value))
         except (ValueError, struct.error) as err:
             raise ConversionError(

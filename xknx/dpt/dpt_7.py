@@ -5,6 +5,7 @@ from __future__ import annotations
 from xknx.exceptions import ConversionError
 
 from .dpt import DPTNumeric
+from .helpers.raw_value import value_to_raw
 from .payload import DPTArray, DPTBinary
 
 
@@ -34,21 +35,24 @@ class DPT2ByteUnsigned(DPTNumeric):
 
     @classmethod
     def to_knx(cls, value: int | float) -> DPTArray:
-        """Serialize to KNX/IP raw data."""
+        """
+        Serialize to KNX/IP raw data.
+
+        `value` is encoded as the nearest multiple of `resolution`; a value
+        halfway between two is rounded away from zero. Numeric strings are accepted.
+        """
         try:
-            knx_value = int(value) // cls.resolution
-            if not cls._test_boundaries(knx_value):
-                raise ValueError("Value out of range")
-            return DPTArray((knx_value >> 8, knx_value & 0xFF))
+            knx_value = value_to_raw(
+                value,
+                resolution=cls.resolution,
+                raw_min=cls.value_min,
+                raw_max=cls.value_max,
+            )
         except ValueError as err:
             raise ConversionError(
                 f"Could not serialize {cls.dpt_name()}", value=value
             ) from err
-
-    @classmethod
-    def _test_boundaries(cls, value: int) -> bool:
-        """Test if value is within defined range for this object."""
-        return cls.value_min <= value <= cls.value_max
+        return DPTArray((knx_value >> 8, knx_value & 0xFF))
 
 
 class DPT2Ucount(DPT2ByteUnsigned):

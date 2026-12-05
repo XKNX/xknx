@@ -108,15 +108,19 @@ class TestDPTScalingSpeed:
         ("time_period", "raw_time_period"),
         [
             (100, 0x01),
-            (150, 0x01),
-            (199, 0x01),
+            (149, 0x01),
+            (150, 0x02),  # halfway is rounded up
+            (199, 0x02),
             (200, 0x02),
-            (250, 0x02),
-            (6_553_599, 0xFFFF),
+            (249, 0x02),
+            (250, 0x03),
+            (6_553_449, 0xFFFE),
+            (6_553_450, 0xFFFF),
+            (6_553_500, 0xFFFF),
         ],
     )
     def test_time_period_rounding(self, time_period: int, raw_time_period: int) -> None:
-        """Test the time period is truncated to 100 ms like DPT 7.004."""
+        """Test the time period is rounded to the nearest 100 ms like DPT 7.004."""
         assert DPTScalingSpeed.to_knx(ScalingSpeed(time_period, 100)) == DPTArray(
             (raw_time_period >> 8, raw_time_period & 0xFF, 0xFF)
         )
@@ -136,10 +140,15 @@ class TestDPTScalingSpeed:
     @pytest.mark.parametrize(
         "value",
         [
-            ScalingSpeed(99, 50),
+            ScalingSpeed(99, 50),  # not rounded up to raw 1
+            ScalingSpeed(50, 50),
+            ScalingSpeed(49, 50),  # would round to raw 0
             ScalingSpeed(0, 50),
             ScalingSpeed(-100, 50),
+            ScalingSpeed(6_553_501, 50),  # not rounded down to raw FFFFh
             ScalingSpeed(6_553_600, 50),
+            ScalingSpeed(float("inf"), 50),  # type: ignore[arg-type]
+            ScalingSpeed(float("nan"), 50),  # type: ignore[arg-type]
             ScalingSpeed(1000, 0),
             ScalingSpeed(1000, 0.1),  # type: ignore[arg-type]
             ScalingSpeed(1000, 101),
@@ -253,6 +262,8 @@ class TestDPTScalingStepTime:
         "value",
         [
             ScalingStepTime(0, 50),
+            ScalingStepTime(0.5, 50),  # type: ignore[arg-type]  # not rounded up to raw 1
+            ScalingStepTime(65_535.4, 50),  # type: ignore[arg-type]
             ScalingStepTime(65_536, 50),
             ScalingStepTime(-1, 50),
             ScalingStepTime(15, 0),

@@ -16,6 +16,12 @@ nav_order: 2
 ### DPT
 
 - Add DPT 20.011 (`DPTErrorClassSystem`, value_type `"error_class_system"`) for the `ErrorClassSystem` enum of `xknx.dpt.dpt_20` - KNX v02.02.01 - Datapoint Types 03.07.02 - §3.21, the system error classes 0 "no fault" to 18. It is the Datapoint Type of `PID_ERROR_CODE` (KNX v01.10.01 - Resources 03.05.01 - §4.2.28).
+- Behaviour change: DPT 7.xxx (`DPT2ByteUnsigned`) and DPT 8.xxx (`DPT2ByteSigned`) `to_knx()` encode a value as the nearest representable raw value instead of truncating it. A value exactly halfway between two raw values is rounded away from zero (DPT 7.003: `5` -> 10 ms, `15` -> 20 ms, `25` -> 30 ms; DPT 8.010: `-0.285` -> -0.29 %). The conversion is exact, so binary floating point error no longer changes the result: DPT 8.010 `0.29` % was sent as 0.28 %, DPT 7.003 `19` ms as 10 ms. `from_knx()` is unchanged. Also changed for both:
+  - A float for a DPT of resolution 1 is rounded instead of truncated: `DPT2Ucount.to_knx(1.5)` sends 2, it was 1.
+  - The range of the DPT applies to the value itself, before rounding. A value outside of it raises `ConversionError` and is never rounded to the limit. DPT 8.xxx truncated values up to one step outside of the range to the limit before - e.g. `DPTPercentV16.to_knx(327.675)` or `DPTValue2Count.to_knx(-32768.9)` now raise.
+  - Numeric strings are accepted by both: `DPT2ByteUnsigned.to_knx("1.5")` raised `ConversionError`, it now sends 2 like `DPT2ByteSigned` did (which sent 1).
+  - Every value that is not a finite number raises `ConversionError`: `inf` raised `OverflowError` and `None` a `TypeError`.
+- Behaviour change: the `time_period` of DPT 225.001 (`DPTScalingSpeed`) is rounded to the nearest 100 ms in the same way instead of being truncated: `150` is sent as 200 ms, it was 100 ms. A `time_period` below 100 ms or above 6 553 500 ms still raises `ConversionError` - `6_553_599` was sent as 6 553 500 ms before.
 
 ### Connection
 

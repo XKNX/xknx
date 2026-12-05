@@ -9,6 +9,7 @@ from typing import Any, Final, Self
 from .dpt import DPTComplex, DPTComplexData
 from .dpt_5 import DPTScaling
 from .dpt_7 import DPT2ByteUnsigned, DPTTimePeriod100Msec, DPTTimePeriodMsec
+from .helpers.raw_value import value_to_raw
 from .payload import DPTArray, DPTBinary
 
 # percent is encoded like DPT 5.001; the specified range starts at 0,4 % (raw 1)
@@ -86,14 +87,22 @@ def _decode(
 def _encode(
     value: ScalingSpeed | ScalingStepTime, time_transcoder: type[DPT2ByteUnsigned]
 ) -> DPTArray:
-    """Encode time period and percent; a raw 0 is out of the specified range."""
-    raw_time_period = time_transcoder.to_knx(value.time_period).value
+    """
+    Encode time period and percent; a raw 0 is out of the specified range.
+
+    The time period is rounded like `time_transcoder` does, but has to be at
+    least one resolution step: a smaller one is not rounded up to raw 1.
+    """
+    raw_time_period = value_to_raw(
+        value.time_period,
+        resolution=time_transcoder.resolution,
+        raw_min=1,
+        raw_max=time_transcoder.value_max,
+    )
     raw_percent = DPTScaling.to_knx(value.percent).value
-    if raw_time_period == (0, 0):
-        raise ValueError(f"Time period out of range: {value}")
     if raw_percent == (0,):
         raise ValueError(f"Percent out of range: {value}")
-    return DPTArray((*raw_time_period, *raw_percent))
+    return DPTArray((raw_time_period >> 8, raw_time_period & 0xFF, *raw_percent))
 
 
 class DPTScalingSpeed(DPTComplex[ScalingSpeed]):
