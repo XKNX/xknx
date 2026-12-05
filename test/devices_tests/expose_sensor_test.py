@@ -789,6 +789,59 @@ class TestExposeSensor:
 
         await xknx.stop()
 
+    async def test_tasks_started_again(
+        self,
+        xknx_no_interface: XKNX,
+        time_travel: EventLoopClockAdvancer,
+    ) -> None:
+        """Test starting the tasks again applies changed values and drops a finished cooldown."""
+        xknx = xknx_no_interface
+        xknx.connection_manager.connection_state_changed(XknxConnectionState.CONNECTED)
+        xknx.cemi_handler = AsyncMock()
+        expose_sensor = ExposeSensor(
+            xknx,
+            value_type="switch",
+            name="TestSensor",
+            group_address="1/2/3",
+            cooldown=2,
+            periodic_send=10,
+        )
+        xknx.devices.async_add(expose_sensor)
+        await xknx.start()
+        periodic_send_task = expose_sensor._periodic_send_task
+        assert periodic_send_task is not None
+
+        await expose_sensor.set(True)
+        await time_travel(0)
+        xknx.cemi_handler.send_telegram.assert_called_once()
+        xknx.cemi_handler.send_telegram.reset_mock()
+        await time_travel(2)
+        cooldown_task = expose_sensor._cooldown_task
+        assert cooldown_task is not None
+        assert cooldown_task.done()
+
+        # started again without being removed - eg. to apply changed values
+        expose_sensor.cooldown = 4
+        expose_sensor.periodic_send = 5
+        expose_sensor.async_start_tasks()
+        assert expose_sensor._periodic_send_task is not periodic_send_task
+        assert periodic_send_task not in xknx.task_registry.tasks
+        assert expose_sensor._cooldown_task is None
+        assert cooldown_task not in xknx.task_registry.tasks
+
+        await time_travel(5)
+        xknx.cemi_handler.send_telegram.assert_called_once()
+        xknx.cemi_handler.send_telegram.reset_mock()
+        # the periodic telegram started a cooldown with the new time
+        assert expose_sensor._cooldown_task is not None
+        await expose_sensor.set(False)
+        await time_travel(2)
+        xknx.cemi_handler.send_telegram.assert_not_called()
+        await time_travel(2)
+        xknx.cemi_handler.send_telegram.assert_called_once()
+
+        await xknx.stop()
+
     async def test_cooldown_before_tasks_started(
         self,
         xknx_no_interface: XKNX,
