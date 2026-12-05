@@ -7,7 +7,7 @@ Controller modes use DPT 20.105.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from functools import partial
 import logging
 from typing import TYPE_CHECKING, Any
@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 from xknx.core import Task
 from xknx.dpt.dpt_1 import HeatCool
 from xknx.dpt.dpt_20 import HVACControllerMode, HVACOperationMode, HVACStatus
-from xknx.exceptions import DeviceIllegalValue
+from xknx.exceptions import ConversionError, DeviceIllegalValue
 from xknx.remote_value import GroupAddressesType
 from xknx.remote_value.remote_value_climate_mode import (
     RemoteValueBinaryHeatCool,
@@ -309,9 +309,10 @@ class ClimateMode(Device):
                 "operation (preset) mode not supported", operation_mode
             )
 
-        for rv in self._iter_remote_values():
-            if rv.writable and not self._skip_uninitialized_hvac_status(rv):
-                rv.set_operation_mode(operation_mode)
+        for rv in self._remote_values_to_write(
+            lambda rv: operation_mode in rv.supported_operation_modes()
+        ):
+            rv.set_operation_mode(operation_mode)
 
         # a pending Standby of the binary operation mode objects is obsolete
         self._binary_standby_task.cancel()
@@ -327,29 +328,47 @@ class ClimateMode(Device):
                 "controller (HVAC) mode not supported", controller_mode
             )
 
-        for rv in self._iter_remote_values():
-            if rv.writable and not self._skip_uninitialized_hvac_status(rv):
-                rv.set_controller_mode(controller_mode)
+        for rv in self._remote_values_to_write(
+            lambda rv: controller_mode in rv.supported_controller_modes()
+        ):
+            rv.set_controller_mode(controller_mode)
 
         self._set_internal_controller_mode(controller_mode)
 
-    def _skip_uninitialized_hvac_status(
-        self, rv: RemoteValueClimateModeBase[Any]
-    ) -> bool:
+    def _remote_values_to_write(
+        self, supports_mode: Callable[[RemoteValueClimateModeBase[Any]], bool]
+    ) -> list[RemoteValueClimateModeBase[Any]]:
         """
-        Return if `rv` is a controller status RemoteValue that can not be written yet.
+        Return the RemoteValues a new mode shall be written to.
 
-        A new controller status can only be derived from a known one. Skipping it
-        instead of raising keeps the other RemoteValues from being left out.
+        A new controller status (HVACStatus) can only be derived from a known one,
+        so a controller status RemoteValue without a value is skipped. Raises
+        ConversionError - before anything is sent - if none of the remaining
+        RemoteValues supports the mode: it would not reach the bus.
         """
-        if isinstance(rv, RemoteValueHVACStatus) and rv.value is None:
-            logger.debug(
+        remote_values: list[RemoteValueClimateModeBase[Any]] = []
+        skipped: RemoteValueClimateModeBase[Any] | None = None
+        mode_supported = False
+        for rv in self._iter_remote_values():
+            if not rv.writable:
+                continue
+            if isinstance(rv, RemoteValueHVACStatus) and rv.value is None:
+                skipped = rv
+                continue
+            remote_values.append(rv)
+            mode_supported = mode_supported or supports_mode(rv)
+        if not mode_supported:
+            raise ConversionError(
+                "HVACStatus value not initialized. Can not write new mode.",
+                device_name=self.name,
+            )
+        if skipped is not None:
+            logger.warning(
                 "%s - %s not initialized. Skipping it when writing new mode.",
                 self.name,
-                rv.feature_name,
+                skipped.feature_name,
             )
-            return True
-        return False
+        return remote_values
 
     @property
     def operation_modes(self) -> list[HVACOperationMode]:

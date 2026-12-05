@@ -374,11 +374,14 @@ class TestClimate:
             xknx, name="TestClimate", group_address_controller_status="1/2/4"
         )
 
-        # needs to be initialized before it can be sent - skipped until then
-        await climate_mode.set_controller_mode(HVACControllerMode.HEAT)
+        # needs to be initialized before it can be sent - nothing else carries the mode
+        with pytest.raises(ConversionError):
+            await climate_mode.set_controller_mode(HVACControllerMode.COOL)
+        with pytest.raises(ConversionError):
+            await climate_mode.set_operation_mode(HVACOperationMode.COMFORT)
         assert xknx.telegrams.qsize() == 0
-        await climate_mode.set_operation_mode(HVACOperationMode.STANDBY)
-        assert xknx.telegrams.qsize() == 0
+        assert climate_mode.controller_mode == HVACControllerMode.HEAT
+        assert climate_mode.operation_mode == HVACOperationMode.STANDBY
 
         climate_mode.process(
             Telegram(
@@ -440,6 +443,54 @@ class TestClimate:
             payload=GroupValueWrite(DPTBinary(False)),
         )
         assert climate_mode.controller_mode == HVACControllerMode.COOL
+
+    async def test_set_mode_uninitialized_controller_status_unsupported(
+        self,
+    ) -> None:
+        """Test setting a mode raises if only an uninitialized controller status supports it."""
+        xknx = XKNX()
+        after_update_callback = Mock()
+        climate_mode = ClimateMode(
+            xknx,
+            name="TestClimate",
+            group_address_operation_mode_comfort="1/2/5",
+            group_address_controller_status="1/2/6",
+            group_address_controller_mode="1/2/7",
+            device_updated_cb=after_update_callback,
+        )
+        # Economy is only supported by the controller status - the comfort object
+        # would be switched off, which doesn't tell the mode
+        assert HVACOperationMode.ECONOMY in climate_mode.operation_modes
+        with pytest.raises(ConversionError):
+            await climate_mode.set_operation_mode(HVACOperationMode.ECONOMY)
+        assert xknx.telegrams.qsize() == 0
+        assert climate_mode.operation_mode == HVACOperationMode.STANDBY
+        after_update_callback.assert_not_called()
+
+        # supported by the comfort object
+        await climate_mode.set_operation_mode(HVACOperationMode.COMFORT)
+        assert xknx.telegrams.qsize() == 1
+        assert xknx.telegrams.get_nowait() == Telegram(
+            destination_address=GroupAddress("1/2/5"),
+            payload=GroupValueWrite(DPTBinary(True)),
+        )
+        assert climate_mode.operation_mode == HVACOperationMode.COMFORT
+        # supported by the controller mode object
+        await climate_mode.set_controller_mode(HVACControllerMode.COOL)
+        assert xknx.telegrams.qsize() == 1
+        assert climate_mode.controller_mode == HVACControllerMode.COOL
+
+        # all written when the controller status is known
+        climate_mode.process(
+            Telegram(
+                destination_address=GroupAddress("1/2/6"),
+                payload=GroupValueWrite(DPTArray((0x21,))),
+            )
+        )
+        xknx.telegrams.get_nowait()
+        await climate_mode.set_operation_mode(HVACOperationMode.ECONOMY)
+        assert xknx.telegrams.qsize() == 2
+        assert climate_mode.operation_mode == HVACOperationMode.ECONOMY
 
     async def test_binary_operation_modes_all_off_standby(
         self, time_travel: EventLoopClockAdvancer
