@@ -8,6 +8,10 @@ nav_order: 2
 
 # Unreleased changes
 
+### Bugfixes
+
+- Climate: a target temperature change before the actuator reported the previous one sends the wrong setpoint shift. Two requests in a row, a target feedback arriving late, and a setpoint shift written by another system each derived the base temperature from a shift the reported target did not belong to yet.
+
 ### Protocol
 
 - Decode and serialize negative `FunctionPropertyStateResponse` messages without return code and data (KNX v02.01.01 - Application Layer 03.03.07 - §3.4.7.3). A missing return code is represented as `None`, distinct from success (`0`).
