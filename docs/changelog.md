@@ -8,9 +8,9 @@ nav_order: 2
 
 # Unreleased changes
 
-### Climate
+### Bugfixes
 
-- A second target temperature request before the target feedback arrived sends the setpoint shift for the base temperature of the first request, instead of deriving it from the new shift and the old target. Only affects devices with a read-only target state.
+- Climate: a target temperature change before the actuator reported the previous one sends the wrong setpoint shift. Two requests in a row, a target feedback arriving late, and a setpoint shift written by another system each derived the base temperature from a shift the reported target did not belong to yet.
 
 ### Protocol
 
