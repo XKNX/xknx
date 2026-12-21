@@ -4025,8 +4025,9 @@ class PropertyDescriptionResponse(APCI):
     `write_level` give the single fields.
 
     If the Interface Object or the Property doesn't exist, `type_`, `max_count`
-    and `access` are all zero, so `max_count == 0` means the Property doesn't
-    exist and `pdt` then reads as PDT_CONTROL.
+    and `access` are all zero. Some devices set the upper bits in the count
+    field. `raw_max_count` retains both received octets for inspection and
+    defaults to None. Only the 12-bit `max_count` is sent.
     """
 
     CODE: ClassVar = APCIExtendedService.PROPERTY_DESCRIPTION_RESPONSE
@@ -4037,6 +4038,9 @@ class PropertyDescriptionResponse(APCI):
     type_: int = 0
     max_count: int = 1
     access: int = 0
+    raw_max_count: int | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
 
     @property
     def writable(self) -> bool:
@@ -4084,6 +4088,7 @@ class PropertyDescriptionResponse(APCI):
             property_index=property_index,
             type_=type_,
             max_count=max_count & 0x0FFF,
+            raw_max_count=max_count,
             access=access,
         )
 

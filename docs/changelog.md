@@ -10,6 +10,7 @@ nav_order: 2
 
 ### Protocol
 
+- `PropertyDescriptionResponse.raw_max_count` exposes the original count field from received telegrams. The 12-bit `max_count` and serialization are unchanged.
 - Decode and serialize negative `FunctionPropertyStateResponse` messages without return code and data (KNX v02.01.01 - Application Layer 03.03.07 - §3.4.7.3). A missing return code is represented as `None`, distinct from success (`0`).
 - Accept function-specific return codes in `FunctionPropertyExtStateResponse` instead of failing to decode the telegram (KNX v02.01.01 - Application Layer 03.03.07 - §3.4.8.3). Return codes not in the `ReturnCode` enum are represented as `int`.
 

@@ -1,5 +1,6 @@
 """Unit test for APCI objects."""
 
+from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
@@ -4162,6 +4163,34 @@ class TestPropertyDescriptionResponse:
             access=7,
         )
 
+    @pytest.mark.parametrize(
+        ("word", "count"),
+        [(0, 0), (0x0FFF, 4095), (0x1000, 0), (0x1001, 1), (0xFFFF, 4095)],
+    )
+    def test_raw_max_count(self, word: int, count: int) -> None:
+        """Retain the received word separately from the 12-bit element count."""
+        raw = bytes.fromhex("03 d9 02 17 03 14") + word.to_bytes(2, "big") + b"\x33"
+        payload = APCI.from_knx(raw)
+
+        assert isinstance(payload, PropertyDescriptionResponse)
+        assert payload.raw_max_count == word
+        assert payload.max_count == count
+        assert payload.pdt == PropertyDataType.PDT_GENERIC_04
+        assert payload.to_knx() == raw[:6] + count.to_bytes(2, "big") + raw[8:]
+
+    def test_max_count_after_edit(self) -> None:
+        """Received metadata cannot override an edited count or its validation."""
+        payload = PropertyDescriptionResponse.from_knx(
+            bytes.fromhex("03 d9 02 17 03 14 10 00 33")
+        )
+        payload = replace(payload, max_count=19)
+        assert payload.raw_max_count == 0x1000
+        assert payload == PropertyDescriptionResponse(2, 23, 3, 0x14, 19, 0x33)
+        assert payload.to_knx() == bytes.fromhex("03 d9 02 17 03 14 00 13 33")
+        payload.max_count = 4096
+        with pytest.raises(ConversionError, match="Max count"):
+            payload.to_knx()
+
     def test_from_knx_wrong_length(self) -> None:
         """Test from_knx raises ConversionError for a too-short APDU."""
         with pytest.raises(ConversionError, match=r".*Invalid length.*"):
@@ -4229,6 +4258,7 @@ class TestPropertyDescriptionResponse:
     def test_description_fields_read_only(self) -> None:
         """Test a Property without write_enable."""
         payload = PropertyDescriptionResponse(type_=0x12, access=0xF0)
+        assert payload.raw_max_count is None
 
         assert payload.writable is False
         assert payload.pdt == PropertyDataType.PDT_GENERIC_02
