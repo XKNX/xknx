@@ -10,7 +10,7 @@ nav_order: 2
 
 ### Bugfixes
 
-- Climate: a target temperature change before the actuator reported the previous one sends the wrong setpoint shift. Two requests in a row, a target feedback arriving late, and a setpoint shift written by another system each derived the base temperature from a shift the reported target did not belong to yet.
+- Climate: keep the base temperature from a target report, so a target change before the previous feedback arrives no longer sends the wrong setpoint shift. A shift report from the actuator (mode change, clamp) re-derives it, and a repeated old target leaves it unchanged.
 
 ### Protocol
 
