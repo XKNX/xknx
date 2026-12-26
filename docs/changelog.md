@@ -6,7 +6,7 @@ nav_order: 2
 
 # Changelog
 
-# Unreleased changes
+# 4.2.0 Programming mode and device fixes 2026-12-26
 
 ### Protocol
 
