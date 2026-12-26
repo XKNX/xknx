@@ -6,6 +6,12 @@ nav_order: 2
 
 # Changelog
 
+# Unreleased changes
+
+### Connection
+
+- A `SearchRequestExtended` with a malformed search request parameter (SRP) is discarded like any other frame that can't be parsed. `SRP.from_knx()` raised `ConversionError` instead of `CouldNotParseKNXIP`, which closed a TCP connection and logged a traceback for UDP.
+
 # 4.2.0 Programming mode and device fixes 2026-12-26
 
 ### Protocol

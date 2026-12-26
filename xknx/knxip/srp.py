@@ -91,11 +91,15 @@ class SRP:
         if size > len(data):
             raise CouldNotParseKNXIP("SRP is larger than actual data size.")
 
-        return SRP(
-            srp_type=SearchRequestParameterType(data[1] & 0x7F),
-            mandatory=bool(data[1] >> SRP.MANDATORY_BIT_INDEX),
-            data=data[2:size],
-        )
+        try:
+            return SRP(
+                srp_type=SearchRequestParameterType(data[1] & 0x7F),
+                mandatory=bool(data[1] >> SRP.MANDATORY_BIT_INDEX),
+                data=data[2:size],
+            )
+        except ConversionError as err:
+            # payload size doesn't match the SRP type
+            raise CouldNotParseKNXIP(f"Invalid SRP: {err.description}") from err
 
     @staticmethod
     def with_programming_mode() -> SRP:

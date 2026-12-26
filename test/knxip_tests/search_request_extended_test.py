@@ -1,5 +1,8 @@
 """Unit test for KNX/IP SearchRequest Extended objects."""
 
+import pytest
+
+from xknx.exceptions import CouldNotParseKNXIP
 from xknx.knxip import HPAI, KNXIPFrame, SearchRequestExtended
 from xknx.knxip.srp import SRP
 
@@ -74,3 +77,9 @@ class TestKNXIPSearchRequestExtended:
         )
 
         assert knxipframe2.to_knx() == raw
+
+    def test_search_request_extended_invalid_srp(self) -> None:
+        """Test parsing a SearchRequest Extended with a malformed SRP KNX/IP packet."""
+        raw = bytes.fromhex("06 10 02 0b 00 12 08 01 e0 00 17 0c 0e 57 04 82 01 02")
+        with pytest.raises(CouldNotParseKNXIP):
+            KNXIPFrame.from_knx(raw)
