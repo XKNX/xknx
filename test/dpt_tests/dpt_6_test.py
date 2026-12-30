@@ -38,6 +38,12 @@ class TestDPTRelativeValue:
         with pytest.raises(ConversionError):
             DPTSignedRelativeValue.to_knx(128)
 
+    @pytest.mark.parametrize("value", [float("inf"), float("-inf")])
+    def test_to_knx_non_finite(self, value: float) -> None:
+        """Test to_knx raises ConversionError for inf."""
+        with pytest.raises(ConversionError):
+            DPTSignedRelativeValue.to_knx(value)
+
     def test_unit(self) -> None:
         """Test unit of 1 byte relative value objects."""
         assert DPTSignedRelativeValue.unit is None
