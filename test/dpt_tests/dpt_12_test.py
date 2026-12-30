@@ -30,6 +30,14 @@ class TestDPT4Byte:
         with pytest.raises(ConversionError):
             DPT4ByteUnsigned.to_knx(4294967296)
 
+    @pytest.mark.parametrize("value", [float("inf"), float("-inf")])
+    def test_to_knx_non_finite(self, value: float) -> None:
+        """Test to_knx raises ConversionError for inf."""
+        with pytest.raises(ConversionError):
+            DPT4ByteUnsigned.to_knx(value)
+        with pytest.raises(ConversionError):
+            DPT4ByteSigned.to_knx(value)
+
     def test_unsigned_value_max_value(self) -> None:
         """Test DPT4ByteUnsigned parsing and streaming."""
         assert DPT4ByteUnsigned.to_knx(4294967295) == DPTArray((0xFF, 0xFF, 0xFF, 0xFF))
