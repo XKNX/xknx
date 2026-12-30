@@ -6,6 +6,12 @@ nav_order: 2
 
 # Changelog
 
+# Unreleased changes
+
+### DPT
+
+- Integer DPT `to_knx()` (DPT 5.xxx, 6.xxx, 17.001 and the struct-based DPT 12.xxx/13.xxx etc.) raises `ConversionError` instead of `OverflowError` for non-finite values (`inf`/`-inf`), matching DPT 14.xxx.
+
 # 4.2.0 Programming mode and device fixes 2026-12-26
 
 ### Protocol
