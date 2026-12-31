@@ -7,12 +7,15 @@ Controller modes use DPT 20.105.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from functools import partial
+import logging
 from typing import TYPE_CHECKING, Any
 
+from xknx.core import Task
 from xknx.dpt.dpt_1 import HeatCool
 from xknx.dpt.dpt_20 import HVACControllerMode, HVACOperationMode, HVACStatus
-from xknx.exceptions import DeviceIllegalValue
+from xknx.exceptions import ConversionError, DeviceIllegalValue
 from xknx.remote_value import GroupAddressesType
 from xknx.remote_value.remote_value_climate_mode import (
     RemoteValueBinaryHeatCool,
@@ -29,9 +32,14 @@ if TYPE_CHECKING:
     from xknx.telegram import GroupValueTelegram
     from xknx.xknx import XKNX
 
+logger = logging.getLogger("xknx.log")
+
 
 class ClimateMode(Device):
     """Class for managing the climate mode."""
+
+    # time to wait for another binary operation mode object before Standby is set
+    DEBOUNCE_TIMEOUT = 0.2
 
     def __init__(
         self,
@@ -94,7 +102,9 @@ class ClimateMode(Device):
             device_name=self.name,
             feature_name="Operation mode Comfort",
             operation_mode=HVACOperationMode.COMFORT,
-            after_update_cb=self._set_internal_operation_mode,
+            after_update_cb=partial(
+                self._set_internal_operation_mode_binary, HVACOperationMode.COMFORT
+            ),
         )
         self.remote_value_operation_mode_standby = RemoteValueBinaryOperationMode(
             xknx,
@@ -104,7 +114,9 @@ class ClimateMode(Device):
             device_name=self.name,
             feature_name="Operation mode Standby",
             operation_mode=HVACOperationMode.STANDBY,
-            after_update_cb=self._set_internal_operation_mode,
+            after_update_cb=partial(
+                self._set_internal_operation_mode_binary, HVACOperationMode.STANDBY
+            ),
         )
         self.remote_value_operation_mode_economy = RemoteValueBinaryOperationMode(
             xknx,
@@ -114,7 +126,9 @@ class ClimateMode(Device):
             device_name=self.name,
             feature_name="Operation mode Economy",
             operation_mode=HVACOperationMode.ECONOMY,
-            after_update_cb=self._set_internal_operation_mode,
+            after_update_cb=partial(
+                self._set_internal_operation_mode_binary, HVACOperationMode.ECONOMY
+            ),
         )
         self.remote_value_operation_mode_protection = RemoteValueBinaryOperationMode(
             xknx,
@@ -124,7 +138,10 @@ class ClimateMode(Device):
             device_name=self.name,
             feature_name="Operation mode Protection",
             operation_mode=HVACOperationMode.BUILDING_PROTECTION,
-            after_update_cb=self._set_internal_operation_mode,
+            after_update_cb=partial(
+                self._set_internal_operation_mode_binary,
+                HVACOperationMode.BUILDING_PROTECTION,
+            ),
         )
         self.remote_value_heat_cool = RemoteValueBinaryHeatCool(
             xknx,
@@ -139,6 +156,13 @@ class ClimateMode(Device):
 
         self.operation_mode = HVACOperationMode.STANDBY
         self.controller_mode = HVACControllerMode.HEAT
+
+        # sets Standby when all binary operation mode objects stay off
+        self._binary_standby_task = Task(
+            name=f"climate_mode.binary_standby_{id(self)}",
+            target=self._binary_operation_modes_off,
+            wait_before_start=self.DEBOUNCE_TIMEOUT,
+        )
 
         self._operation_modes = self.gather_operation_modes(only_writable=True)
         if operation_modes is not None:
@@ -177,6 +201,10 @@ class ClimateMode(Device):
             self.gather_controller_modes(only_writable=False)
         )
 
+    def async_remove_tasks(self) -> None:
+        """Remove async tasks of device."""
+        self.xknx.task_registry.remove_task(self._binary_standby_task)
+
     def _iter_remote_values(
         self,
     ) -> Iterator[RemoteValueClimateModeBase[Any]]:
@@ -185,6 +213,12 @@ class ClimateMode(Device):
         yield self.remote_value_controller_mode
         yield self.remote_value_controller_status
         yield self.remote_value_heat_cool
+        yield from self._iter_binary_operation_modes()
+
+    def _iter_binary_operation_modes(
+        self,
+    ) -> Iterator[RemoteValueBinaryOperationMode]:
+        """Iterate the binary operation mode RemoteValue classes."""
         yield self.remote_value_operation_mode_comfort
         yield self.remote_value_operation_mode_economy
         yield self.remote_value_operation_mode_protection
@@ -197,6 +231,66 @@ class ClimateMode(Device):
         if operation_mode is not None and operation_mode != self.operation_mode:
             self.operation_mode = operation_mode
             self.after_update()
+
+    def _set_internal_operation_mode_binary(
+        self,
+        binary_mode: HVACOperationMode,
+        operation_mode: HVACOperationMode | None,
+    ) -> None:
+        """
+        Set internal value of operation mode from a binary operation mode object.
+
+        `operation_mode` is `None` when the object for `binary_mode` was switched off.
+        Unless a combined object (operation mode or controller status) with a state
+        address reports the operation mode, switching off the active mode means
+        - the mode of another binary object that is still on - eg. Comfort is
+          resumed when Building Protection ends, or
+        - Standby when no other binary object is on. It is set after
+          `DEBOUNCE_TIMEOUT` so no transient Standby is reported when the object of
+          the new mode is switched on after the one of the previous mode was switched off.
+        """
+        if operation_mode is None:
+            if (
+                self.remote_value_operation_mode.readable
+                or self.remote_value_controller_status.readable
+            ):
+                # a combined object reports the operation mode. One without a
+                # state address is only written to - it would never report Standby
+                return
+            if binary_mode != self.operation_mode:
+                # an inactive mode was switched off - eg. the previous mode after
+                # the new one was already set
+                return
+            operation_mode = self._binary_operation_mode_on()
+            if operation_mode is None:
+                # wait for the object of a new mode to be switched on
+                self.xknx.task_registry.start_task(self._binary_standby_task)
+                return
+        self._binary_standby_task.cancel()
+        self._set_internal_operation_mode(operation_mode)
+
+    def _binary_operation_mode_on(self) -> HVACOperationMode | None:
+        """
+        Return the mode of the binary operation mode object that is on.
+
+        If more than one is on, Building Protection has priority over Comfort
+        and Comfort over Economy. The Standby object is left out: its value may be
+        outdated when it is only written to, and it being on means Standby just
+        like all objects being off - `None` is returned for both.
+        """
+        for rv in (
+            self.remote_value_operation_mode_protection,
+            self.remote_value_operation_mode_comfort,
+            self.remote_value_operation_mode_economy,
+        ):
+            if rv.value is not None:
+                return rv.value
+        return None
+
+    def _binary_operation_modes_off(self) -> None:
+        """Set Standby if all binary operation mode objects are still off."""
+        if self._binary_operation_mode_on() is None:
+            self._set_internal_operation_mode(HVACOperationMode.STANDBY)
 
     def _set_internal_controller_mode(
         self, controller_mode: HVACControllerMode
@@ -233,10 +327,13 @@ class ClimateMode(Device):
                 "operation (preset) mode not supported", operation_mode
             )
 
-        for rv in self._iter_remote_values():
-            if rv.writable:
-                rv.set_operation_mode(operation_mode)
+        for rv in self._remote_values_to_write(
+            lambda rv: operation_mode in rv.supported_operation_modes()
+        ):
+            rv.set_operation_mode(operation_mode)
 
+        # a pending Standby of the binary operation mode objects is obsolete
+        self._binary_standby_task.cancel()
         self._set_internal_operation_mode(operation_mode)
 
     async def set_controller_mode(self, controller_mode: HVACControllerMode) -> None:
@@ -249,11 +346,47 @@ class ClimateMode(Device):
                 "controller (HVAC) mode not supported", controller_mode
             )
 
-        for rv in self._iter_remote_values():
-            if rv.writable:
-                rv.set_controller_mode(controller_mode)
+        for rv in self._remote_values_to_write(
+            lambda rv: controller_mode in rv.supported_controller_modes()
+        ):
+            rv.set_controller_mode(controller_mode)
 
         self._set_internal_controller_mode(controller_mode)
+
+    def _remote_values_to_write(
+        self, supports_mode: Callable[[RemoteValueClimateModeBase[Any]], bool]
+    ) -> list[RemoteValueClimateModeBase[Any]]:
+        """
+        Return the RemoteValues a new mode shall be written to.
+
+        A new controller status (HVACStatus) can only be derived from a known one,
+        so a controller status RemoteValue without a value is skipped. Raises
+        ConversionError - before anything is sent - if none of the remaining
+        RemoteValues supports the mode: it would not reach the bus.
+        """
+        remote_values: list[RemoteValueClimateModeBase[Any]] = []
+        skipped: RemoteValueClimateModeBase[Any] | None = None
+        mode_supported = False
+        for rv in self._iter_remote_values():
+            if not rv.writable:
+                continue
+            if isinstance(rv, RemoteValueHVACStatus) and rv.value is None:
+                skipped = rv
+                continue
+            remote_values.append(rv)
+            mode_supported = mode_supported or supports_mode(rv)
+        if not mode_supported:
+            raise ConversionError(
+                "HVACStatus value not initialized. Can not write new mode.",
+                device_name=self.name,
+            )
+        if skipped is not None:
+            logger.warning(
+                "%s - %s not initialized. Skipping it when writing new mode.",
+                self.name,
+                skipped.feature_name,
+            )
+        return remote_values
 
     @property
     def operation_modes(self) -> list[HVACOperationMode]:
@@ -275,8 +408,8 @@ class ClimateMode(Device):
                 if only_writable and not rv.writable:
                     continue
                 operation_modes.extend(rv.supported_operation_modes())
-        # remove duplicates
-        return list(set(operation_modes))
+        # remove duplicates - keeping the order
+        return list(dict.fromkeys(operation_modes))
 
     def gather_controller_modes(
         self, only_writable: bool = True
@@ -288,8 +421,8 @@ class ClimateMode(Device):
                 if only_writable and not rv.writable:
                     continue
                 controller_modes.extend(rv.supported_controller_modes())
-        # remove duplicates
-        return list(set(controller_modes))
+        # remove duplicates - keeping the order
+        return list(dict.fromkeys(controller_modes))
 
     def process_group_write(self, telegram: GroupValueTelegram) -> None:
         """Process incoming and outgoing GROUP WRITE telegram."""
