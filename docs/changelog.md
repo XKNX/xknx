@@ -8,6 +8,12 @@ nav_order: 2
 
 # Unreleased changes
 
+### Features
+
+- `xknx.secure.FactoryDefaultSetupKey` parses the code printed on a KNX Data Secure device - its KNX Serial Number and FDSK, checked by their CRC - and creates it with `to_code()`.
+
+# 4.2.0 Programming mode and device fixes 2026-12-26
+
 ### Protocol
 
 - Decode and serialize negative `FunctionPropertyStateResponse` messages without return code and data (KNX v02.01.01 - Application Layer 03.03.07 - §3.4.7.3). A missing return code is represented as `None`, distinct from success (`0`).
@@ -16,6 +22,7 @@ nav_order: 2
 ### DPT
 
 - Add DPT 20.011 (`DPTErrorClassSystem`, value_type `"error_class_system"`) for the `ErrorClassSystem` enum of `xknx.dpt.dpt_20` - KNX v02.02.01 - Datapoint Types 03.07.02 - §3.21, the system error classes 0 "no fault" to 18. It is the Datapoint Type of `PID_ERROR_CODE` (KNX v01.10.01 - Resources 03.05.01 - §4.2.28).
+- DPT 14.xxx `to_knx()` raises `ConversionError` instead of `OverflowError` for values too large for a 4 octet float (eg. `1e39`).
 
 ### Connection
 
@@ -26,6 +33,18 @@ nav_order: 2
 
 - Add `dmp_prog_mode_switch_r_co(conn, mode, verify=False)` and `dm_prog_mode_switch(xknx, individual_address, mode, verify=False)` to `xknx.management.procedures` - KNX v02.01.02 - Management Procedures 03.05.02 - §3.13 DM_ProgMode_Switch, switching the Programming Mode of a device at memory 60h (Realisation Type 2) on or off, on an already-open connection or opening and closing its own.
 - Add the helpers `prog_mode_property_switch_conn(conn, mode, verify=False)`, which switches the Programming Mode through the Device Object's `PID_PROGMODE` (Realisation Type 1), and `prog_mode_switch(xknx, individual_address, mode, verify=False)`, which picks memory 60h or `PID_PROGMODE` by the device's mask version. Both are not in the spec.
+
+### Devices
+
+- Cover: a second `set_position()` while the up/down telegram of a previous one is still queued no longer cancels the auto stopper (the cover drove to the end position instead of stopping at the requested position). An up/down telegram received from the bus always cancels the auto stopper, also while an up/down telegram of `set_position()` is still queued or was never sent.
+- Cover: `TravelCalculator` no longer raises `ZeroDivisionError` for a cover configured with travel time `0` - the target position is reached immediately.
+- Climate: `RemoteValueSetpointShift` rounds to the nearest `setpoint_shift_step` instead of truncating (`0.3` K at step `0.1` was sent as `0.2` K) and decoded values are rounded to the precision of the step (`0.3` instead of `0.30000000000000004`). **Behaviour change**
+- Climate: `ClimateMode.set_operation_mode()` / `set_controller_mode()` skip a controller status RemoteValue (`group_address_controller_status`) whose value isn't known yet (logged as warning) instead of raising `ConversionError` after the other RemoteValues were partially written. If none of the remaining RemoteValues supports the mode, `ConversionError` is raised before anything is sent and the mode is left unchanged. `operation_modes` / `controller_modes` keep a deterministic order.
+- Climate: with binary operation mode objects (`group_address_operation_mode_comfort` / `_economy` / `_protection` / `_standby`) and no combined object reporting the operation mode (no `group_address_operation_mode_state` / `group_address_controller_status_state`), the operation mode is set to `Standby` when the active mode's object is switched off and no other binary object is on - as documented. It is set after `ClimateMode.DEBOUNCE_TIMEOUT` (0.2 seconds), so no `Standby` is reported in between when the object of the new mode is switched on after the one of the previous mode was switched off. If another binary object is still on, its mode is set instead (`Building Protection` before `Comfort` before `Economy`) - eg. `Comfort` is resumed when frost protection ends. Previously the last active mode was kept. **Behaviour change**
+- BinarySensor: with `reset_after`, a `GroupValueResponse` carrying `True` after the reset is processed as a change again.
+- ExposeSensor: `cooldown` and `periodic_send` work again after the device was removed and re-added or `xknx` was stopped and started again. They are attributes of the device now - changed values apply the next time its tasks are started (device added again or XKNX restarted).
+- DateDevice / DateTimeDevice: `value` returns `None` (and logs on debug level) instead of raising `ValueError` for received values the DPT accepts but `datetime` can't represent - eg. February 31st for DPT 11.001 or `24:00:00` and invalid time fields for DPT 19.001. `DateTimeDevice.value` is also `None` when the received DPT 19.001 value has the fault flag set (the `KNXDateTime` is still available at `remote_value.value`). **Behaviour change**
+- `RemoteValueScaling.to_knx()` (Cover position / angle, Light brightness, Fan speed) raises `ConversionError` for values outside of `range_from`..`range_to` instead of producing an invalid payload that failed later when sending. `RemoteValueScaling` raises `ConversionError` on initialization for `range_from == range_to` instead of `ZeroDivisionError` when sending.
 
 ### Internal
 
@@ -72,10 +91,6 @@ nav_order: 2
 
 - Add `xknx.profile.PropertyDataType` - KNX v01.04.01 - Standardized Identifier Tables 03.07.03 - §4.1 Table 6, the Property Datatypes of Interface Object Properties. Its `size` property gives the size in octets per element, or `None` where the PDT alone doesn't fix it. `PropertyDescriptionResponse` gets `writable`, `pdt`, `read_level` and `write_level` properties for the single fields of its `type_` and `access` octets (KNX v02.01.01 - Application Layer 03.03.07 - §3.4.3.1), named like the fields of `PropertyExtDescriptionResponse`. `type_` and `access` keep holding the whole octets. Together they tell the element size of a Property before reading it, e.g. whether a device's Group Object Association Table (`PID_TABLE`) holds 2 or 4 octets per entry.
 - Add connectionless point-to-point communication - KNX v01.02.03 - Transport Layer 03.03.04 - §1.5, telegrams sent as `T_Data_Individual` without a transport connection. `async with xknx.management.connectionless(address) as connectionless:` provides a `P2PConnectionless` with `send()`, `receive()` and `request()`, like `Broadcast` and `BroadcastContext` for one device. While it is open, the `T_Data_Individual` telegrams the device sends are handed to it - they were dropped as unhandled before, so a response to a connectionless request could not be received. `receive(expected, timeout)` yields every telegram of the device carrying `expected` until `timeout` elapses, for procedures that need more than the first response. `request()` returns the first telegram carrying the payload's `RESPONSE_TYPE` and skips any other, and raises `ManagementConnectionTimeout` if none arrives within `timeout` (keyword, default 6 seconds). Concurrent `request()` calls are sent one after the other, as nothing in a response tells which request it answers. A `connection()` to the same device may be open at the same time.
-
-### Features
-
-- `xknx.secure.FactoryDefaultSetupKey` parses the code printed on a KNX Data Secure device - its KNX Serial Number and FDSK, checked by their CRC - and creates it with `to_code()`.
 
 ### DPT
 
