@@ -480,6 +480,7 @@ class P2PConnection:
         "_expected_sequence_number",
         "_last_response_time",
         "_response_waiter",
+        "_unwaited_ack_sequence_number",
         "address",
         "disconnect_hook",
         "rate_limit",
@@ -506,6 +507,7 @@ class P2PConnection:
         self._last_response_time: float = 0
 
         self._ack_waiter: asyncio.Future[TAck | TNak] | None = None
+        self._unwaited_ack_sequence_number: int | None = None
         self._response_waiter: asyncio.Future[Telegram] = (
             asyncio.get_event_loop().create_future()
         )
@@ -593,10 +595,20 @@ class P2PConnection:
                 self._response_waiter.set_exception(ManagementConnectionRefused())
             return
         if isinstance(telegram.tpci, TAck | TNak):
-            if not self._ack_waiter:
-                logger.warning("Received unexpected ACK/NAK: %s", telegram)
+            if self._ack_waiter:
+                self._ack_waiter.set_result(telegram.tpci)
                 return
-            self._ack_waiter.set_result(telegram.tpci)
+            if telegram.tpci.sequence_number == self._unwaited_ack_sequence_number:
+                # the device ACKs a telegram sent with wait_for_ack=False
+                # (e.g. A_Restart) - expected, not a warning. A NAK for it
+                # stays a warning below.
+                self._unwaited_ack_sequence_number = None
+                if isinstance(telegram.tpci, TAck):
+                    logger.debug(
+                        "Received ACK for telegram sent without waiting: %s", telegram
+                    )
+                    return
+            logger.warning("Received unexpected ACK/NAK: %s", telegram)
             return
         if not isinstance(telegram.tpci, TDataConnected):
             logger.warning(
@@ -648,12 +660,16 @@ class P2PConnection:
         after `MANAGEMENT_ACK_TIMEOUT` without an ACK - and validates the ACK's
         sequence number. The response itself still has to be processed by
         `_receive` before sending the next telegram. Set `wait_for_ack=False`
-        for commands the device doesn't ACK back.
+        for commands the device doesn't ACK back - if it ACKs anyway, that
+        ACK is accepted silently instead of logged as unexpected.
         """
         if not self._connected:
             raise ManagementConnectionRefused(
                 "Management connection disconnected by the peer."
             )
+        # a late ACK for an earlier unwaited telegram is no longer expected
+        # once the next telegram goes out
+        self._unwaited_ack_sequence_number = None
         seq_num = next(self.sequence_number)
         telegram = Telegram(
             destination_address=self.address,
@@ -663,6 +679,7 @@ class P2PConnection:
         )
         if not wait_for_ack:
             await self.xknx.cemi_handler.send_telegram(telegram)
+            self._unwaited_ack_sequence_number = seq_num
             return
 
         ack: TAck | TNak | None = None
@@ -706,10 +723,14 @@ class P2PConnection:
                 f"Ack sequence number {ack.sequence_number} does not match request sequence number of {telegram}"
             )
 
-    async def _receive(self, expected_payload: type[APCI] | None) -> Telegram:
+    async def _receive(
+        self,
+        expected_payload: type[APCI] | None,
+        timeout: float = MANAGEMENT_CONNECTION_TIMEOUT,
+    ) -> Telegram:
         """Wait for a telegram from the KNX device."""
         try:
-            async with asyncio.timeout(MANAGEMENT_CONNECTION_TIMEOUT):
+            async with asyncio.timeout(timeout):
                 telegram = await self._response_waiter
         except TimeoutError:
             raise ManagementConnectionTimeout(
@@ -727,16 +748,27 @@ class P2PConnection:
 
     @overload
     async def request(
-        self, payload: APCIRequest[APCIResponseT]
+        self,
+        payload: APCIRequest[APCIResponseT],
+        *,
+        timeout: float = MANAGEMENT_CONNECTION_TIMEOUT,
     ) -> Telegram[APCIResponseT]: ...
     @overload
-    async def request(self, payload: APCI) -> Telegram: ...
-    async def request(self, payload: APCI) -> Telegram:
+    async def request(
+        self, payload: APCI, *, timeout: float = MANAGEMENT_CONNECTION_TIMEOUT
+    ) -> Telegram: ...
+    async def request(
+        self, payload: APCI, *, timeout: float = MANAGEMENT_CONNECTION_TIMEOUT
+    ) -> Telegram:
         """
         Send a payload to the KNX device and wait for the response.
 
         The response is verified against `type(payload).RESPONSE_TYPE` if the
-        payload defines one - see `APCIRequest`.
+        payload defines one - see `APCIRequest`. `timeout` is how long to
+        wait for the response once the device ACKed the request - pass a
+        longer one for slow devices, like for `P2PConnectionless.request()`.
+        Raises `ManagementConnectionTimeout` if no response arrives within
+        `timeout` seconds.
         """
         if not self._connected:
             raise ManagementConnectionRefused(
@@ -752,6 +784,6 @@ class P2PConnection:
 
         expected = payload.RESPONSE_TYPE if isinstance(payload, APCIRequest) else None
         await self.send_data(payload)
-        response = await self._receive(expected)
+        response = await self._receive(expected, timeout)
         self._last_response_time = time.time()
         return response
