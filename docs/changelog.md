@@ -6,6 +6,12 @@ nav_order: 2
 
 # Changelog
 
+# Unreleased changes
+
+### Bugfixes
+
+- `KNXDateTime.from_dict()` (DPT 19.001) accepts `day_of_week: None`, which `KNXDateTime.as_dict()` writes for an invalid day of week, so the dict of a received date and time can be read back and sent again.
+
 # 4.2.0 Programming mode and device fixes 2026-12-26
 
 ### Protocol
