@@ -234,6 +234,12 @@ class Climate(Device):
             else False
         )
 
+    def async_remove_tasks(self) -> None:
+        """Remove async tasks of device and its mode."""
+        super().async_remove_tasks()
+        if self.mode is not None:
+            self.mode.async_remove_tasks()
+
     @property
     def is_on(self) -> bool:
         """Return power status."""
