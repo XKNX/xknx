@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from xknx import XKNX
 from xknx.devices import Cover
 from xknx.dpt import DPTArray, DPTBinary
-from xknx.telegram import GroupAddress, Telegram
+from xknx.telegram import GroupAddress, Telegram, TelegramDirection
 from xknx.telegram.apci import GroupValueRead, GroupValueWrite
 
 from ..conftest import EventLoopClockAdvancer
@@ -997,6 +997,130 @@ class TestCover:
                 destination_address=GroupAddress("1/2/2"),
                 payload=GroupValueWrite(DPTBinary(True)),
             )
+
+    async def test_auto_stop_second_set_position(
+        self, time_travel: EventLoopClockAdvancer
+    ) -> None:
+        """Test the auto stopper survives processing the up/down telegrams of two set_position calls."""
+        xknx = XKNX()
+        cover = Cover(
+            xknx,
+            name="TestCoverAutoStop",
+            group_address_long="1/2/1",
+            group_address_stop="1/2/2",
+            travel_time_down=10,
+            travel_time_up=10,
+        )
+        with patch("time.time") as mock_time:
+            mock_time.return_value = 1517000000.0
+            await cover.set_position(0)
+            _ = xknx.telegrams.get_nowait()
+
+            await cover.set_position(50)
+            await time_travel(1)
+            mock_time.return_value = 1517000001.0
+            # new target before the first telegram was processed
+            await cover.set_position(80)
+            assert xknx.telegrams.qsize() == 2
+            telegram_1 = xknx.telegrams.get_nowait()
+            telegram_2 = xknx.telegrams.get_nowait()
+            assert telegram_1 == telegram_2
+            assert telegram_1.payload == GroupValueWrite(DPTBinary(True))
+            # both telegrams were sent for the auto stopper - processing them shall not cancel it
+            cover.process(telegram_1)
+            cover.process(telegram_2)
+            assert not cover._auto_stop_task.done()
+            assert cover._auto_stop_pending_telegrams == 0
+
+            await time_travel(6)
+            mock_time.return_value = 1517000007.0
+            assert xknx.telegrams.qsize() == 0
+            await time_travel(1)
+            mock_time.return_value = 1517000008.0
+            assert xknx.telegrams.qsize() == 1
+            assert xknx.telegrams.get_nowait() == Telegram(
+                destination_address=GroupAddress("1/2/2"),
+                payload=GroupValueWrite(DPTBinary(True)),
+            )
+            # an up/down telegram from the bus cancels the auto stopper - even
+            # if the telegram of set_position() was not processed yet
+            await cover.set_position(50)
+            _ = xknx.telegrams.get_nowait()
+            assert not cover._auto_stop_task.done()
+            assert cover._auto_stop_pending_telegrams == 1
+            cover.process(
+                Telegram(
+                    destination_address=GroupAddress("1/2/1"),
+                    direction=TelegramDirection.INCOMING,
+                    payload=GroupValueWrite(DPTBinary(False)),
+                )
+            )
+            assert cover._auto_stop_task.done()
+            assert cover._auto_stop_pending_telegrams == 0
+
+    async def test_auto_stop_unsent_telegrams(
+        self, time_travel: EventLoopClockAdvancer
+    ) -> None:
+        """Test up/down telegrams that were never processed don't keep the auto stopper from being cancelled later."""
+        xknx = XKNX()
+        cover = Cover(
+            xknx,
+            name="TestCoverAutoStop",
+            group_address_long="1/2/1",
+            group_address_stop="1/2/2",
+            travel_time_down=10,
+            travel_time_up=10,
+        )
+        up_telegram = Telegram(
+            destination_address=GroupAddress("1/2/1"),
+            payload=GroupValueWrite(DPTBinary(False)),
+        )
+        with patch("time.time") as mock_time:
+            mock_time.return_value = 1517000000.0
+            await cover.set_position(0)
+            _ = xknx.telegrams.get_nowait()
+
+            # telegrams are not sent (eg. disconnected) - so never processed
+            await cover.set_position(20)
+            await cover.set_position(30)
+            await cover.set_position(40)
+            assert cover._auto_stop_pending_telegrams == 3
+            while not xknx.telegrams.empty():
+                _ = xknx.telegrams.get_nowait()
+            # the auto stopper elapses - its stop telegram is not processed either
+            await time_travel(4)
+            mock_time.return_value = 1517000004.0
+            assert xknx.telegrams.qsize() == 1
+            _ = xknx.telegrams.get_nowait()
+            assert cover._auto_stop_task.done()
+            assert cover._auto_stop_pending_telegrams == 0
+
+            # a later run only waits for its own telegram
+            await cover.set_position(80)
+            assert cover._auto_stop_pending_telegrams == 1
+            cover.process(xknx.telegrams.get_nowait())
+            assert cover._auto_stop_pending_telegrams == 0
+            assert not cover._auto_stop_task.done()
+            # an up/down telegram sent by xknx itself (eg. `set_up()`) cancels it
+            cover.process(up_telegram)
+            assert cover._auto_stop_task.done()
+
+            # stale count while the auto stopper is still running
+            await cover.set_position(60)
+            await cover.set_position(50)
+            while not xknx.telegrams.empty():
+                _ = xknx.telegrams.get_nowait()
+            assert cover._auto_stop_pending_telegrams == 2
+            # a telegram from the bus is never one of ours
+            cover.process(
+                Telegram(
+                    destination_address=GroupAddress("1/2/1"),
+                    direction=TelegramDirection.INCOMING,
+                    payload=GroupValueWrite(DPTBinary(False)),
+                )
+            )
+            assert cover._auto_stop_task.done()
+            assert cover._auto_stop_pending_telegrams == 0
 
     async def test_periodic_update(self, time_travel: EventLoopClockAdvancer) -> None:
         """Test periodic update functionality."""
