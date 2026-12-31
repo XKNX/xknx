@@ -38,16 +38,16 @@ async def test_dmp_load_state_machine_write_r_co_mem(xknx: XKNX) -> None:
 
 
 async def test_dmp_load_state_machine_write_r_co_mem_event_data(xknx: XKNX) -> None:
-    """Test the event data following the state machine / event octet."""
+    """Test the event data of AllocAbsDataSeg: segment type and ID, then the segment."""
     conn = await connect(xknx, [None, memory_response(2, 0xB6EB)])
     await dmp_load_state_machine_write_r_co_mem(
         conn,
         ResourceObjectType.OBJECT_ASSOCIATION_TABLE,
         LoadEvent.ADDITIONAL_LOAD_CONTROLS,
-        b"\x00\x40\x00",
+        bytes.fromhex("00 00 4200 0100 ff 03 80"),
     )
     assert sent_requests(xknx)[0] == apci.MemoryWrite(
-        address=0x0104, data=b"\x23\x00\x40\x00" + bytes(7)
+        address=0x0104, data=bytes.fromhex("23 00 00 4200 0100 ff 03 80 00")
     )
 
 

@@ -40,9 +40,11 @@ async def dmp_load_state_machine_write_r_co_mem(
         OBJECT_ASSOCIATION_TABLE, OBJECT_APPLICATION_PROGRAM or
         OBJECT_INTERFACE_PROGRAM (PEI program)
     :param event: The Load Event
-    :param event_data: The data following the state machine / event octet - e.g.
-        segment type, segment ID and the allocation of an AllocAbsDataSeg
-        event. At most 10 octets; filled up with 00h.
+    :param event_data: The data following the state machine / event octet. For
+        the Additional Load Controls it starts with the segment type and the
+        segment ID (00h) - e.g. for AllocAbsDataSeg 00h, 00h, start address (2
+        octets), length (2 octets), access attributes, memory type and memory
+        attributes. At most 10 octets; filled up with 00h.
     :param verify: Read the load state up to 3 times until it is the one
         `event` leads to (KNX v01.10.01 - Resources 03.05.01 - §4.23.2.3.3,
         Table 94). Disabled, the state is read once.
