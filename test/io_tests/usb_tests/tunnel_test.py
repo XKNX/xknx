@@ -42,7 +42,13 @@ from xknx.secure.keyring import sync_load_keyring
 from xknx.telegram import GroupAddress, IndividualAddress, Telegram
 from xknx.telegram.apci import GroupValueWrite
 
-from .conftest import SPACELOGIC_ENUMERATION, FakeHIDModule, FakeInterface, until
+from .conftest import (
+    SPACELOGIC_ENUMERATION,
+    FakeHIDDevice,
+    FakeHIDModule,
+    FakeInterface,
+    until,
+)
 
 
 def _group_write(source: IndividualAddress) -> CEMIFrame:
@@ -768,6 +774,86 @@ class TestUSBTunnel:
         await asyncio.sleep(0.1)
         await tunnel.disconnect()
         assert self.states[-1][0] is XknxConnectionState.DISCONNECTED
+
+    @pytest.mark.parametrize("stop_reconnect_first", [False, True])
+    async def test_stopped_while_reconnect_opens(
+        self,
+        fake_hid: FakeHIDModule,
+        monkeypatch: pytest.MonkeyPatch,
+        stop_reconnect_first: bool,
+    ) -> None:
+        """Test the interface a stopped reconnect was opening is closed again."""
+        tunnel = USBTunnel(
+            self.xknx,
+            cemi_received_callback=self.cemi_received,
+            auto_reconnect=True,
+            auto_reconnect_wait=0,
+        )
+        await tunnel.connect()
+        interface = fake_hid.interface
+        interface.unplugged.set()
+        await until(lambda: self.states[-1][0] is XknxConnectionState.DISCONNECTED)
+        await until(lambda: fake_hid.closed == 1)
+
+        opening = threading.Event()
+        opened = threading.Event()
+        open_path = FakeHIDDevice.open_path
+
+        def slow_open_path(device: FakeHIDDevice, path: bytes) -> None:
+            opening.set()
+            assert opened.wait(2)
+            open_path(device, path)
+
+        monkeypatch.setattr(FakeHIDDevice, "open_path", slow_open_path)
+        interface.unplugged.clear()
+        await until(opening.is_set)
+        stop = asyncio.create_task(
+            tunnel.stop_reconnect() if stop_reconnect_first else tunnel.disconnect()
+        )
+        await asyncio.sleep(0.05)
+        # the executor's thread still opens the interface: that is waited for
+        assert not stop.done()
+        opened.set()
+        await stop
+        assert tunnel._reconnect_task is None
+        assert interface.open_count == 2
+        assert fake_hid.closed == 2
+        await tunnel.disconnect()
+        assert fake_hid.closed == 2
+        assert self.states[-1][0] is XknxConnectionState.DISCONNECTED
+
+    async def test_open_cancelled(
+        self, fake_hid: FakeHIDModule, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Test a cancelled open keeps what was opened for close(), and nothing when opening failed."""
+        info = find_usb_interfaces()[0]
+        opening = threading.Event()
+        opened = threading.Event()
+        open_path = FakeHIDDevice.open_path
+
+        def slow_open_path(device: FakeHIDDevice, path: bytes) -> None:
+            opening.set()
+            assert opened.wait(2)
+            open_path(device, path)
+
+        monkeypatch.setattr(FakeHIDDevice, "open_path", slow_open_path)
+        for unplugged, closed in ((False, 1), (True, 1)):
+            opening.clear()
+            opened.clear()
+            if unplugged:
+                fake_hid.interface.unplugged.set()
+            device = HIDDevice(info, report_received=Mock(), connection_lost=Mock())
+            task = asyncio.create_task(device.open())
+            await until(opening.is_set)
+            task.cancel()
+            await asyncio.sleep(0)
+            opened.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert (device._device is None) is unplugged
+            assert device._reader is None
+            await device.close()
+            assert fake_hid.closed == closed
 
     async def test_ignored_frames(self, fake_hid: FakeHIDModule) -> None:
         """Test invalid and foreign frames are dropped."""

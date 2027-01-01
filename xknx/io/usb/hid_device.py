@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
 import importlib
@@ -386,16 +387,14 @@ class HIDDevice:
         """
         self._loop = asyncio.get_running_loop()
         try:
-            device = await self._loop.run_in_executor(None, _open_device, self.info)
+            device = await self._open_in_executor(self.info)
         except CommunicationError as err:
             device = None
             for alternative in await self._loop.run_in_executor(
                 None, _in_other_backends, self.info
             ):
                 try:
-                    device = await self._loop.run_in_executor(
-                        None, _open_device, alternative
-                    )
+                    device = await self._open_in_executor(alternative)
                 except CommunicationError as alternative_err:
                     logger.debug("%s", alternative_err)
                     continue
@@ -418,6 +417,24 @@ class HIDDevice:
             target=self._read_reports, name="xknx-usb-read", daemon=True
         )
         self._reader.start()
+
+    async def _open_in_executor(self, info: USBDeviceInfo) -> Any:
+        """
+        Open the device in the executor. Raise CommunicationError on failure.
+
+        Cancelling this doesn't stop the executor's thread from opening the device.
+        So when it is cancelled (e.g. a reconnect stopped by `disconnect()`), the
+        opening is waited for and the device is kept for `close()` to close it -
+        else it would stay open for as long as the process runs.
+        """
+        assert self._loop is not None
+        opening = self._loop.run_in_executor(None, _open_device, info)
+        try:
+            return await asyncio.shield(opening)
+        except asyncio.CancelledError:
+            with suppress(CommunicationError):
+                self._device = await opening
+            raise
 
     def _read_reports(self) -> None:
         """Read HID reports until closed. Runs in the reader thread."""

@@ -1085,8 +1085,7 @@ class USBTunnel(Interface):
     async def stop_reconnect(self) -> None:
         """Stop reconnecting for good - the connection is about to be shut down."""
         self.auto_reconnect = False
-        if self._reconnect_task is not None:
-            self._reconnect_task.cancel()
+        await _cancel(self._reconnect_task)
 
     async def disconnect(self) -> None:
         """
@@ -1100,9 +1099,7 @@ class USBTunnel(Interface):
         was_established = self._established
         self._reconnect_on_loss = False
         self._prepare_disconnect()
-        for task in (self._reconnect_task, self._setup_task):
-            if task is not None:
-                task.cancel()
+        await _cancel(self._reconnect_task, self._setup_task)
         if was_established and self._emi is not EMIID.CEMI:
             await self._switch_back()
         await self._close_device()
@@ -1481,6 +1478,20 @@ def _preferred_emi_type(supported: SupportedEMIType) -> EMIID:
         if flag in supported:
             return emi_id
     raise CommunicationError("KNX USB interface supports no EMI type")
+
+
+async def _cancel(*tasks: asyncio.Task[None] | None) -> None:
+    """
+    Cancel tasks and wait until they have ended.
+
+    A cancelled task still cleans up - a reconnect closes the interface it was
+    about to open - which has to be done before the connection is closed.
+    """
+    running = [task for task in tasks if task is not None]
+    for task in running:
+        task.cancel()
+    if running:
+        await asyncio.gather(*running, return_exceptions=True)
 
 
 def _error_text(error_code: CEMIErrorCode | int) -> str:
