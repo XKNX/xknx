@@ -2,6 +2,8 @@
 
 from unittest.mock import AsyncMock, Mock, patch
 
+import pytest
+
 from xknx import XKNX
 from xknx.devices import Cover
 from xknx.dpt import DPTArray, DPTBinary
@@ -455,6 +457,88 @@ class TestCover:
             destination_address=GroupAddress("1/2/2"),
             payload=GroupValueWrite(DPTBinary(0)),
         )
+
+    @pytest.mark.parametrize(
+        ("position", "actions", "expected_step"),
+        [
+            # position unknown - eg. first movement after startup
+            (None, [("set_down",)], 1),
+            (None, [("set_up",)], 0),
+            (None, [("set_position", 100)], 1),
+            (None, [("set_position", 50)], 0),
+            # assumed to be at the end position already
+            (100, [("set_down",)], 1),
+            (0, [("set_up",)], 0),
+            # tilting after a finished movement in the other direction
+            (100, [("set_up",), ("set_angle", 0), ("set_angle", 100)], 1),
+            (0, [("set_down",), ("set_angle", 0)], 0),
+            # moving after tilting in the other direction
+            (0, [("set_angle", 0), ("set_position", 90)], 1),
+            (100, [("set_angle", 0), ("set_angle", 100), ("set_position", 10)], 0),
+        ],
+    )
+    async def test_stop_step_direction(
+        self,
+        time_travel: EventLoopClockAdvancer,
+        position: int | None,
+        actions: list[tuple[str | int, ...]],
+        expected_step: int,
+    ) -> None:
+        """Test stopping by a step in the direction of the latest movement."""
+        xknx = XKNX()
+        cover = Cover(
+            xknx,
+            name="TestCoverStopStepDirection",
+            group_address_long="1/2/1",
+            group_address_short="1/2/2",
+            group_address_position="1/2/3",
+            group_address_angle="1/2/5",
+            travel_time_down=0,
+            travel_time_up=0,
+        )
+        xknx.devices.async_add(cover)
+        if position is not None:
+            cover.travelcalculator.set_position(position)
+        for method, *args in actions:
+            await getattr(cover, str(method))(*args)
+            telegram = xknx.telegrams.get_nowait()
+            telegram.direction = TelegramDirection.OUTGOING
+            cover.process(telegram)
+
+        await cover.stop()
+        assert xknx.telegrams.qsize() == 1
+        assert xknx.telegrams.get_nowait() == Telegram(
+            destination_address=GroupAddress("1/2/2"),
+            payload=GroupValueWrite(DPTBinary(expected_step)),
+        )
+        await time_travel(0)
+        xknx.devices.async_remove(cover)
+
+    async def test_stop_step_direction_while_traveling(self) -> None:
+        """Test a previous tilt doesn't change the step direction while traveling."""
+        xknx = XKNX()
+        cover = Cover(
+            xknx,
+            name="TestCoverStopStepDirectionTraveling",
+            group_address_long="1/2/1",
+            group_address_short="1/2/2",
+            group_address_angle="1/2/5",
+        )
+        xknx.devices.async_add(cover)
+        cover.travelcalculator.set_position(0)
+        await cover.set_angle(0)
+        await cover.set_position(90)
+        assert cover.is_closing()
+        assert xknx.telegrams.qsize() == 2
+        xknx.telegrams.get_nowait()
+        xknx.telegrams.get_nowait()
+
+        await cover.stop()
+        assert xknx.telegrams.get_nowait() == Telegram(
+            destination_address=GroupAddress("1/2/2"),
+            payload=GroupValueWrite(DPTBinary(1)),
+        )
+        xknx.devices.async_remove(cover)
 
     #
     # TEST POSITION

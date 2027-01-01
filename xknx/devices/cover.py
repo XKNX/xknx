@@ -175,7 +175,6 @@ class Cover(Device):
         """Move cover down."""
         if self.updown.writable:
             self.updown.down()
-            self._travel_direction_tilt = None
             self._start_position_update(
                 target_position=self.travelcalculator.position_closed
             )
@@ -186,7 +185,6 @@ class Cover(Device):
         """Move cover up."""
         if self.updown.writable:
             self.updown.up()
-            self._travel_direction_tilt = None
             self._start_position_update(
                 target_position=self.travelcalculator.position_open
             )
@@ -206,15 +204,12 @@ class Cover(Device):
         if self.stop_.writable:
             self.stop_.on()
         elif self.step.writable:
-            if TravelStatus.DIRECTION_UP in (
-                self.travelcalculator.travel_direction,
-                self._travel_direction_tilt,
-            ):
+            direction = self.travelcalculator.travel_direction
+            if self._travel_direction_tilt is not None and not self.is_traveling():
+                direction = self._travel_direction_tilt
+            if direction is TravelStatus.DIRECTION_UP:
                 self.step.decrease()
-            elif TravelStatus.DIRECTION_DOWN in (
-                self.travelcalculator.travel_direction,
-                self._travel_direction_tilt,
-            ):
+            elif direction is TravelStatus.DIRECTION_DOWN:
                 self.step.increase()
         else:
             logger.warning("Stop not supported for device %s", self.get_name())
@@ -255,6 +250,8 @@ class Cover(Device):
 
     def _start_position_update(self, target_position: int) -> None:
         """Start the travel calculator and run device callbacks."""
+        # a tilt movement is superseded
+        self._travel_direction_tilt = None
         self.travelcalculator.start_travel(target_position)
         self.after_update()
         if self.travelcalculator.is_traveling():

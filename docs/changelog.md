@@ -6,6 +6,12 @@ nav_order: 2
 
 # Changelog
 
+# Unreleased changes
+
+### Devices
+
+- Cover: `stop()` of a cover without `group_address_stop` sends the step in the direction of the latest movement. Nothing was sent if the cover was moved by `group_address_position` while its position was unknown - eg. after startup - so it didn't stop. The step was sent in the wrong direction when moving down with an unknown position or when assumed to be closed already, and when tilting and moving in different directions one after the other.
+
 # 4.2.0 Programming mode and device fixes 2026-12-26
 
 ### Protocol
