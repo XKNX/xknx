@@ -6,6 +6,12 @@ nav_order: 2
 
 # Changelog
 
+# Unreleased changes
+
+### Management
+
+- Add the helpers for the temporary routing through a coupler used as Security Proxy - KNX AN192 v06 - Coupler security extensions - §2.3.1.3 and §2.3.1.4, not in the spec as procedures: `unicast_white_list_add_conn`, `unicast_white_list_revoke_conn`, `unicast_white_list_retrigger_conn` and `unicast_white_list_check_conn` for its Temporary Unicast White Lists (PID_PTP_ROUTING_TEMP), `broadcast_routing_temp_write_conn` and `broadcast_routing_temp_read_conn` for its temporary broadcast and system broadcast routing (PID_BC_ROUTING_TEMP) on a `CouplerSide`. `ResourceRouterPropertyId` has the coupler's PIDs 80 to 84.
+
 # 4.2.0 Programming mode and device fixes 2026-12-26
 
 ### Protocol
