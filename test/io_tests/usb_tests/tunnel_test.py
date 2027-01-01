@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Callable, Sequence
+import gc
 import importlib.abc
 from importlib.machinery import ModuleSpec
 import importlib.util
@@ -10,6 +11,7 @@ from pathlib import Path
 import sys
 import threading
 from types import ModuleType
+from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -1094,6 +1096,34 @@ class TestUSBTunnel:
         await tunnel.stop_reconnect()
         await tunnel.disconnect()
         assert fake_hid.closed == interface.open_count
+
+    async def test_failing_write_leaves_no_unretrieved_exception(
+        self, fake_hid: FakeHIDModule
+    ) -> None:
+        """Test a request failing while it is sent leaves no exception for asyncio to report."""
+        reported: list[dict[str, Any]] = []
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _loop, context: reported.append(context))
+        tunnel = USBTunnel(
+            self.xknx,
+            cemi_received_callback=self.cemi_received,
+            auto_reconnect=True,
+            auto_reconnect_wait=0,
+        )
+        await tunnel.connect()
+        interface = fake_hid.interface
+        opened = interface.open_count
+        interface.write_result = -1
+        with pytest.raises(CommunicationError, match="returned -1"):
+            await tunnel.send_cemi(GROUP_WRITE)
+        # every reconnect fails sending its first request
+        await until(lambda: interface.open_count >= opened + 3)
+        interface.write_result = None
+        await until(lambda: self.states[-1][0] is XknxConnectionState.CONNECTED)
+        await tunnel.stop_reconnect()
+        await tunnel.disconnect()
+        gc.collect()
+        assert not reported
 
     async def test_failing_write_without_reconnect(
         self, fake_hid: FakeHIDModule, caplog: pytest.LogCaptureFixture
