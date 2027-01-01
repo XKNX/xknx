@@ -80,17 +80,31 @@ class TravelCalculator:
         """Start traveling to position."""
         if self._last_known_position is None:
             self.set_position(_travel_to_position)
+            self.travel_direction = self._direction_to(_travel_to_position)
             return
         self.stop()
         self._last_known_position_timestamp = time.time()
         self._travel_to_position = _travel_to_position
         self._position_confirmed = False
 
-        self.travel_direction = (
-            TravelStatus.DIRECTION_DOWN
-            if _travel_to_position > self._last_known_position
-            else TravelStatus.DIRECTION_UP
+        self.travel_direction = self._direction_to(
+            _travel_to_position, from_position=self._last_known_position
         )
+
+    def _direction_to(
+        self, to_position: int, from_position: int | None = None
+    ) -> TravelStatus:
+        """
+        Return the direction of a movement to `to_position`.
+
+        The fully closed position is always reached by moving down, even if the
+        cover is assumed to be there already or its position is unknown.
+        """
+        if to_position == self.position_closed or (
+            from_position is not None and to_position > from_position
+        ):
+            return TravelStatus.DIRECTION_DOWN
+        return TravelStatus.DIRECTION_UP
 
     def start_travel_up(self) -> None:
         """Start traveling up."""
