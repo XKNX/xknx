@@ -42,7 +42,8 @@ class DPTSceneNumber(DPTValue1ByteUnsigned):
             if not cls._test_boundaries(knx_value + 1):
                 raise ValueError("Value out of range")
             return DPTArray(knx_value)
-        except ValueError as err:
+        except (ValueError, OverflowError) as err:
+            # OverflowError: int(float('inf'))
             raise ConversionError(
                 f"Could not serialize {cls.dpt_name()}", value=value
             ) from err

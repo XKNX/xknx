@@ -37,6 +37,12 @@ class TestDPTSceneNumber:
         with pytest.raises(ConversionError):
             DPTSceneNumber.to_knx("fnord")
 
+    @pytest.mark.parametrize("value", [float("inf"), float("-inf")])
+    def test_to_knx_non_finite(self, value: float) -> None:
+        """Test DPTSceneNumber.to_knx raises ConversionError for inf."""
+        with pytest.raises(ConversionError):
+            DPTSceneNumber.to_knx(value)
+
     def test_from_knx_wrong_parameter(self) -> None:
         """Test parsing of DPTSceneNumber with wrong value (3 byte array)."""
         with pytest.raises(CouldNotParseTelegram):
