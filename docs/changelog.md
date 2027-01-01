@@ -6,6 +6,17 @@ nav_order: 2
 
 # Changelog
 
+# Unreleased changes
+
+### Management
+
+- `P2PConnection.request()` and `P2PConnectionless.request()` take only the response to the request - KNX v02.01.01 - Application Layer 03.03.07 - §3.4, §3.5: the remote application answers with the values of the request.
+  - `APCIRequest.is_response(payload)` accepts its `RESPONSE_TYPE`. Requests addressing memory or an Interface Object Property also need the response to name the same address, or the same Interface Object, Property and start index. A late response with the same address or Property can not be told apart and is still accepted.
+  - Any other telegram is skipped and the request goes on waiting until its timeout. A response of the wrong type now ends in `ManagementConnectionTimeout` after 6 seconds instead of an immediate `ManagementConnectionError("Received unexpected telegram")`. `ManagementConnectionTimeout` is a `ManagementConnectionError`, so code catching that keeps working.
+  - Before, `P2PConnection.request()` took the next telegram, also one that arrived while no request waited, e.g. the late response to a request that timed out and was then sent again. Such a telegram is now dropped with the warning "Received unexpected point-to-point telegram", and so are telegrams left from the previous request.
+  - Telegrams arriving back to back while a request waits are queued (up to 16) instead of dropped. A `T_Disconnect` right behind a skipped telegram ends the request with `ManagementConnectionRefused`.
+  - The memory procedures no longer raise for a response echoing another address - it is skipped as no response to their request.
+
 # 4.2.0 Programming mode and device fixes 2026-12-26
 
 ### Protocol
