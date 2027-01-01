@@ -40,6 +40,7 @@ from .flags import (
     CEMIFrameType,
     CEMIPriority,
 )
+from .rf import RF_MEDIUM_INFO_LENGTH, RF_MEDIUM_INFO_TYPE, RFMediumInfo
 
 
 class CEMIInfo:
@@ -72,6 +73,73 @@ class CEMIInfo:
     def to_knx(self) -> bytes:
         """Serialize to KNX/IP raw data."""
         return bytes((len(self.raw),)) + self.raw
+
+    def items(self) -> list[tuple[int, bytes]]:
+        """
+        Return the additional information as (type id, information) pairs.
+
+        Each one is a type id, a length octet and that many octets - KNX v01.04.02 -
+        External Message Interface 03.06.03 - §4.1.4.3.1. Raise CouldNotParseCEMI
+        when the octets are not made up of such entries.
+        """
+        entries: list[tuple[int, bytes]] = []
+        position = 0
+        end = len(self.raw)
+        while position < end:
+            if position + 2 > end:
+                raise CouldNotParseCEMI(
+                    f"Additional information ends within an entry: {self.raw.hex()}"
+                )
+            length = self.raw[position + 1]
+            if position + 2 + length > end:
+                raise CouldNotParseCEMI(
+                    f"Additional information longer than its block: {self.raw.hex()}"
+                )
+            entries.append(
+                (self.raw[position], self.raw[position + 2 : position + 2 + length])
+            )
+            position += 2 + length
+        return entries
+
+    def rf_medium_info(self) -> RFMediumInfo | None:
+        """
+        Return the RF medium information (type 02h); None without one.
+
+        KNX v01.04.02 - External Message Interface 03.06.03 - §4.1.4.3.2. Raise
+        CouldNotParseCEMI when the additional information is malformed.
+        """
+        for info_type, data in self.items():
+            if info_type != RF_MEDIUM_INFO_TYPE:
+                continue
+            if len(data) != RF_MEDIUM_INFO_LENGTH:
+                raise CouldNotParseCEMI(
+                    f"RF medium information has 8 octets, not {len(data)}: "
+                    f"{self.raw.hex()}"
+                )
+            return RFMediumInfo.from_knx(data)
+        return None
+
+    def with_rf_medium_info(self, rf_medium_info: RFMediumInfo) -> CEMIInfo:
+        """
+        Return this additional information with `rf_medium_info` in place of an RF medium information it has.
+
+        The entries stay sorted in ascending order of their type ids - KNX v01.04.02 -
+        External Message Interface 03.06.03 - §4.1.4.3.1. Raise CouldNotParseCEMI
+        when the additional information is malformed.
+        """
+        entries = [
+            (info_type, data)
+            for info_type, data in self.items()
+            if info_type != RF_MEDIUM_INFO_TYPE
+        ]
+        added = rf_medium_info.to_knx()
+        raw = b""
+        for info_type, data in entries:
+            if added and info_type > RF_MEDIUM_INFO_TYPE:
+                raw += added
+                added = b""
+            raw += bytes((info_type, len(data))) + data
+        return CEMIInfo(raw + added)
 
     def __repr__(self) -> str:
         """Return object as readable string."""
@@ -224,8 +292,15 @@ class CEMILData(CEMIData):
         )
 
     @classmethod
-    def from_knx(cls, raw: bytes) -> CEMILData:
-        """Parse L_DATA_IND, CEMIMessageCode.L_DATA_REQ, CEMIMessageCode.L_DATA_CON."""
+    def from_knx(cls, raw: bytes, *, npdu_length_void: bool = False) -> CEMILData:
+        """
+        Parse L_DATA_IND, CEMIMessageCode.L_DATA_REQ, CEMIMessageCode.L_DATA_CON.
+
+        With `npdu_length_void` the NPDU length octet 'L' is ignored and the length
+        is taken from the frame: a frame mapped to or from KNX RF carries 00h there
+        - KNX v01.04.02 - External Message Interface 03.06.03 - §4.1.5.3.2 NOTE 1,
+        §4.1.5.4.2, §4.1.5.4.3.
+        """
         if len(raw) < 8:
             raise CouldNotParseCEMI(
                 f"CEMI too small. Length: {len(raw)}; CEMI: {raw.hex()}"
@@ -263,8 +338,8 @@ class CEMILData(CEMIData):
             else IndividualAddress.from_knx(raw[4:6])
         )
 
-        _npdu_len = raw[6]
         _tpdu = raw[7:]
+        _npdu_len = len(_tpdu) - 1 if npdu_length_void else raw[6]
         _apdu = bytes([_tpdu[0] & 0b11]) + _tpdu[1:]  # clear TPCI bits
         if len(_apdu) != (_npdu_len + 1):  # TCPI octet not included in NPDU length
             raise CouldNotParseCEMI(
@@ -693,7 +768,7 @@ class CEMIFrame:
             return CEMIFrame(
                 code=code,
                 info=info,
-                data=CEMILData.from_knx(remainder),
+                data=CEMILData.from_knx(remainder, npdu_length_void=_maps_to_rf(info)),
             )
         if code == CEMIMessageCode.M_PROP_READ_REQ:
             return CEMIFrame(code=code, data=CEMIMPropReadRequest.from_knx(raw[1:]))
@@ -739,3 +814,17 @@ class CEMIFrame:
     def __eq__(self, other: object) -> bool:
         """Equal operator."""
         return self.__dict__ == other.__dict__
+
+
+def _maps_to_rf(info: CEMIInfo) -> bool:
+    """
+    Return whether an L_Data frame is mapped to or from KNX RF.
+
+    That is indicated by the RF medium information in its additional information -
+    KNX v01.04.02 - External Message Interface 03.06.03 - §4.1.5.3.2 NOTE 1. A
+    malformed additional information is left to the receiver that reads it.
+    """
+    try:
+        return any(info_type == RF_MEDIUM_INFO_TYPE for info_type, _ in info.items())
+    except CouldNotParseCEMI:
+        return False
