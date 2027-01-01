@@ -2,11 +2,14 @@
 
 from unittest.mock import Mock, patch
 
+import pytest
+
 from xknx import XKNX
 from xknx.devices import Light
 from xknx.devices.light import ColorTemperatureType
 from xknx.dpt import DPTArray, DPTBinary
 from xknx.dpt.dpt_242 import XYYColor
+from xknx.exceptions import ConversionError
 from xknx.telegram import GroupAddress, Telegram
 from xknx.telegram.apci import GroupValueRead, GroupValueWrite
 
@@ -697,6 +700,128 @@ class TestLight:
             mock_warn.assert_called_with(
                 "Dimming not supported for device %s", "TestLight"
             )
+
+    async def test_set_brightness_with_transition(self) -> None:
+        """Test setting the brightness with a transition time via DPT 225.001."""
+        xknx = XKNX()
+        light = Light(
+            xknx,
+            name="TestLight",
+            group_address_switch="1/2/3",
+            group_address_brightness_speed="1/2/5",
+        )
+        assert light.supports_brightness
+        assert light.supports_brightness_transition
+        await light.set_brightness(230, transition_seconds=6.0)
+        assert xknx.telegrams.qsize() == 1
+        telegram = xknx.telegrams.get_nowait()
+        assert telegram == Telegram(
+            destination_address=GroupAddress("1/2/5"),
+            payload=GroupValueWrite(DPTArray((0x00, 0x3C, 0xE6))),
+        )
+
+    async def test_set_brightness_with_transition_not_supported(self) -> None:
+        """Test setting the brightness with a transition time when not configured."""
+        xknx = XKNX()
+        light = Light(
+            xknx,
+            name="TestLight",
+            group_address_switch="1/2/3",
+            group_address_brightness="1/2/5",
+        )
+        xknx.devices.async_add(light)
+
+        with patch("logging.Logger.warning") as mock_warn:
+            await light.set_brightness(23, transition_seconds=6.0)
+            assert xknx.telegrams.qsize() == 0
+            mock_warn.assert_called_with(
+                "Dimming with transition time not supported for device %s",
+                "TestLight",
+            )
+
+    async def test_set_brightness_speed_only_without_transition_raises(self) -> None:
+        """Test that a speed-only light requires a transition time."""
+        xknx = XKNX()
+        light = Light(
+            xknx,
+            name="TestLight",
+            group_address_switch="1/2/3",
+            group_address_brightness_speed="1/2/5",
+        )
+        assert light.supports_brightness
+        with pytest.raises(ConversionError):
+            await light.set_brightness(23)
+        assert xknx.telegrams.qsize() == 0
+
+    async def test_set_brightness_transition_out_of_range(self) -> None:
+        """Test transition times outside 0.1..6553.5 s raise ConversionError."""
+        xknx = XKNX()
+        light = Light(
+            xknx,
+            name="TestLight",
+            group_address_switch="1/2/3",
+            group_address_brightness_speed="1/2/5",
+        )
+        for transition_seconds in (0.0, 0.05, 6553.55, 6554.0):
+            with pytest.raises(ConversionError):
+                await light.set_brightness(23, transition_seconds=transition_seconds)
+        assert xknx.telegrams.qsize() == 0
+        # the boundaries are valid
+        await light.set_brightness(255, transition_seconds=0.1)
+        await light.set_brightness(0, transition_seconds=6553.5)
+        assert xknx.telegrams.qsize() == 2
+        assert xknx.telegrams.get_nowait() == Telegram(
+            destination_address=GroupAddress("1/2/5"),
+            payload=GroupValueWrite(DPTArray((0x00, 0x01, 0xFF))),
+        )
+        assert xknx.telegrams.get_nowait() == Telegram(
+            destination_address=GroupAddress("1/2/5"),
+            payload=GroupValueWrite(DPTArray((0xFF, 0xFF, 0x03))),
+        )
+
+    async def test_set_brightness_with_transition_low_values_never_off(
+        self,
+    ) -> None:
+        """Test that brightness 1..255 never serializes a raw percent of 0."""
+        xknx = XKNX()
+        light = Light(
+            xknx,
+            name="TestLight",
+            group_address_switch="1/2/3",
+            group_address_brightness_speed="1/2/5",
+        )
+        await light.set_brightness(1, transition_seconds=6.0)
+        telegram = xknx.telegrams.get_nowait()
+        assert telegram == Telegram(
+            destination_address=GroupAddress("1/2/5"),
+            payload=GroupValueWrite(DPTArray((0x00, 0x3C, 0x03))),
+        )
+        await light.set_brightness(255, transition_seconds=6.0)
+        telegram = xknx.telegrams.get_nowait()
+        assert telegram == Telegram(
+            destination_address=GroupAddress("1/2/5"),
+            payload=GroupValueWrite(DPTArray((0x00, 0x3C, 0xFF))),
+        )
+
+    def test_str_with_brightness_speed(self) -> None:
+        """Test __str__ lists the speed object and not an empty brightness."""
+        xknx = XKNX()
+        light = Light(
+            xknx,
+            name="TestLight",
+            group_address_switch="1/2/3",
+            group_address_brightness_speed="1/2/5",
+        )
+        assert "brightness_speed=<1/2/5" in str(light)
+        assert "brightness=<" not in str(light)
+        light = Light(
+            xknx,
+            name="TestLight",
+            group_address_switch="1/2/3",
+            group_address_brightness="1/2/4",
+        )
+        assert "brightness=<1/2/4" in str(light)
+        assert "brightness_speed=" not in str(light)
 
     async def test_set_individual_color_with_gloabl_switch(self) -> None:
         """Test switching on and dimming a Light with global addresses."""
