@@ -786,6 +786,41 @@ class TestUSBTunnel:
         with pytest.raises(CommunicationError, match="PID_COMM_MODE"):
             await self.tunnel().connect()
 
+    async def test_no_comm_mode(self, fake_hid: FakeHIDModule) -> None:
+        """Test an interface without PID_COMM_MODE: it supports the data link layer only."""
+        interface = fake_hid.interface
+        del interface.properties[(8, 52)]
+        # "Void DP": write access to a non existing property
+        interface.refused_writes[(8, 52)] = 0x07
+        tunnel = self.tunnel()
+        await tunnel.connect()
+        assert interface.written_cemi() == [
+            bytes.fromhex("f6000801341001 00"),  # PID_COMM_MODE := data link layer
+            # not read back
+            bytes.fromhex("fc000001391001"),  # PID_SUBNET_ADDR
+            bytes.fromhex("fc0000013a1001"),  # PID_DEVICE_ADDR
+            bytes.fromhex("fc000001381001"),  # PID_MAX_APDU_LENGTH
+        ]
+        assert self.states[-1][0] is XknxConnectionState.CONNECTED
+        await tunnel.send_cemi(GROUP_WRITE)
+        await until(lambda: self.cemi_received.call_count == 1)
+        # after a reset it is set up again the same way
+        interface.reset()
+        await until(lambda: len(interface.written_cemi()) == 9)
+        await until(lambda: self.states[-1][0] is XknxConnectionState.CONNECTED)
+        await tunnel.disconnect()
+
+    async def test_no_comm_mode_for_busmonitor(self, fake_hid: FakeHIDModule) -> None:
+        """Test an interface without PID_COMM_MODE can't be switched to the bus monitor mode."""
+        interface = fake_hid.interface
+        del interface.properties[(8, 52)]
+        interface.refused_writes[(8, 52)] = 0x07
+        with pytest.raises(
+            CommunicationError, match="PID_COMM_MODE failed: CEMI_ERROR_VOID_DP"
+        ):
+            await self.tunnel(busmonitor=True).connect()
+        assert fake_hid.closed == 1
+
     async def test_comm_mode_not_switched(self, fake_hid: FakeHIDModule) -> None:
         """Test an interface confirming the data link layer without switching to it."""
         interface = fake_hid.interface

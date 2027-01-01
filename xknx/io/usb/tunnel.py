@@ -106,6 +106,15 @@ _K = TypeVar("_K")
 _V = TypeVar("_V")
 
 
+class _PropertyRefused(CommunicationError):
+    """The interface answered a property access with an error code."""
+
+    def __init__(self, message: str, error_code: CEMIErrorCode | int) -> None:
+        """Initialize _PropertyRefused."""
+        super().__init__(message)
+        self.error_code = error_code
+
+
 class _PendingRequests(Generic[_K, _V]):
     """Requests to the interface waiting for their answer, matched by a key."""
 
@@ -520,7 +529,14 @@ class USBTunnel(Interface):
         return int.from_bytes(data[:2], "big") if len(data) >= 2 else None
 
     async def _set_communication_mode(self) -> None:
-        """Switch the cEMI server to the data link layer or the bus monitor mode and verify it."""
+        """
+        Switch the cEMI server to the data link layer or the bus monitor mode and verify it.
+
+        A cEMI server without PID_COMM_MODE supports the data link layer only, and
+        needs no switching to it - KNX v01.04.02 - External Message Interface
+        03.06.03 - §4.2.2.4.2.1. It answers the access to the property it doesn't
+        have with the error code "Void DP" (§4.1.7.3.7.2).
+        """
         communication_mode = bytes(
             (
                 CommunicationMode.DATA_LINK_LAYER_BUSMONITOR
@@ -528,11 +544,21 @@ class USBTunnel(Interface):
                 else CommunicationMode.DATA_LINK_LAYER,
             )
         )
-        await self._property_write(
-            ResourceObjectType.OBJECT_CEMI_SERVER,
-            ResourceCEMIServerPropertyId.PID_COMM_MODE,
-            communication_mode,
-        )
+        try:
+            await self._property_write(
+                ResourceObjectType.OBJECT_CEMI_SERVER,
+                ResourceCEMIServerPropertyId.PID_COMM_MODE,
+                communication_mode,
+            )
+        except _PropertyRefused as ex:
+            if self.busmonitor or ex.error_code != CEMIErrorCode.CEMI_ERROR_VOID_DP:
+                raise
+            logger.debug(
+                "KNX USB interface %s has no PID_COMM_MODE: it supports the data "
+                "link layer only",
+                self.device_info,
+            )
+            return
         active_mode = await self._property_read(
             ResourceObjectType.OBJECT_CEMI_SERVER,
             ResourceCEMIServerPropertyId.PID_COMM_MODE,
@@ -1287,9 +1313,10 @@ class USBTunnel(Interface):
         )
         assert isinstance(response.data, CEMIMPropWriteResponse)
         if response.data.error_code is not None:
-            raise CommunicationError(
+            raise _PropertyRefused(
                 f"Writing property {property_id.name} failed: "
-                f"{_error_text(response.data.error_code)}"
+                f"{_error_text(response.data.error_code)}",
+                response.data.error_code,
             )
 
     async def send_cemi(self, cemi: CEMIFrame) -> None:
