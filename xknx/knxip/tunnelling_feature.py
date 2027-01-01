@@ -21,7 +21,13 @@ from .knxip_enum import KNXIPServiceType, TunnellingFeatureType
 
 
 class _TunnellingFeature:
-    """Base representation of a KNX Tunnelling Feature interface request."""
+    """
+    Base representation of a KNX Tunnelling Feature interface request.
+
+    `feature_type` is an int for an Interface Feature xknx doesn't know, e.g. in
+    the E_ADDRESS_VOID response of a server - KNX v01.07.01 - Tunnelling 03.08.04
+    - §3.5. Received frames have a known `TunnellingFeatureType`.
+    """
 
     HEADER_LENGTH = 4
     FEATURE_ID_LENGTH = 2
@@ -31,7 +37,8 @@ class _TunnellingFeature:
         communication_channel_id: int = 1,
         sequence_counter: int = 0,
         status_code: ErrorCode = ErrorCode.E_NO_ERROR,
-        feature_type: TunnellingFeatureType = TunnellingFeatureType.SUPPORTED_EMI_TYPE,
+        feature_type: TunnellingFeatureType
+        | int = TunnellingFeatureType.SUPPORTED_EMI_TYPE,
         data: bytes = b"",
     ) -> None:
         """Initialize _TunnellingFeature object."""
@@ -43,6 +50,15 @@ class _TunnellingFeature:
 
     def _has_data(self) -> bool:
         return True
+
+    @property
+    def feature_id(self) -> int:
+        """Return the Interface Feature identifier."""
+        return (
+            self.feature_type.value
+            if isinstance(self.feature_type, TunnellingFeatureType)
+            else self.feature_type
+        )
 
     def calculated_length(self) -> int:
         """Get length of KNX/IP body."""
@@ -78,7 +94,7 @@ class _TunnellingFeature:
             self.communication_channel_id,
             self.sequence_counter,
             self.status_code.value,
-            self.feature_type.value,
+            self.feature_id,
             self.data,
         )
 
@@ -167,7 +183,8 @@ class TunnellingFeatureResponse(_TunnellingFeature, KNXIPBodyResponse):
         self,
         communication_channel_id: int = 1,
         sequence_counter: int = 0,
-        feature_type: TunnellingFeatureType = TunnellingFeatureType.SUPPORTED_EMI_TYPE,
+        feature_type: TunnellingFeatureType
+        | int = TunnellingFeatureType.SUPPORTED_EMI_TYPE,
         return_code: ReturnCode = ReturnCode.E_SUCCESS,
         data: bytes = b"",
     ) -> None:
@@ -210,7 +227,7 @@ class TunnellingFeatureResponse(_TunnellingFeature, KNXIPBodyResponse):
             self.communication_channel_id,
             self.sequence_counter,
             self.status_code.value,
-            self.feature_type.value,
+            self.feature_id,
             self.return_code.value,
             self.data,
         )

@@ -138,7 +138,21 @@ class TestKNXIPConnectResponse:
         )
         knxipframe2 = KNXIPFrame.init_from_body(connect_response)
 
-        assert knxipframe2.to_knx() == raw
+        # a refusal is sent without data endpoint and CRD
+        assert knxipframe2.to_knx() == bytes.fromhex("06 10 02 06 00 08 C0 24")
+
+    def test_connect_response_refusal(self) -> None:
+        """Test a refusal is 8 octets: communication channel and status only."""
+        raw = bytes.fromhex("06 10 02 06 00 08 00 22")
+        knxipframe, rest = KNXIPFrame.from_knx(raw)
+        assert rest == b""
+        assert isinstance(knxipframe.body, ConnectResponse)
+        assert knxipframe.body.communication_channel == 0
+        assert knxipframe.body.status_code == ErrorCode.E_CONNECTION_TYPE
+        assert knxipframe.body.calculated_length() == 2
+
+        refusal = ConnectResponse(status_code=ErrorCode.E_CONNECTION_TYPE)
+        assert KNXIPFrame.init_from_body(refusal).to_knx() == raw
 
     def test_connect_response_connection_error_lox(self) -> None:
         """

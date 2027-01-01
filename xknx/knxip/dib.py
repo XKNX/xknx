@@ -331,11 +331,15 @@ class TunnelingSlotStatus(NamedTuple):
     free: bool
 
     def __bytes__(self) -> bytes:
-        """Serialize to KNX/IP raw data."""
+        """
+        Serialize to KNX/IP raw data.
+
+        The reserved bits 15 to 3 are set to 1 - KNX v01.06.02 - Core 03.08.02 - §7.5.4.8.
+        """
         return bytes(
             (
-                0x00,  # reserved
-                self.usable << 2 | self.authorized << 1 | self.free,
+                0xFF,  # reserved
+                0xF8 | self.usable << 2 | self.authorized << 1 | self.free,
             )
         )
 

@@ -84,3 +84,15 @@ class TestKNXIPSRP:
         """Test to and from KNX."""
         assert bytes(srp) == expected_bytes
         assert SRP.from_knx(expected_bytes) == srp
+
+    @pytest.mark.parametrize("mandatory", [False, True])
+    def test_unknown_type(self, mandatory: bool) -> None:
+        """Test an unknown type code is kept as int, with its data."""
+        raw = bytes((0x04, mandatory << 7 | 0x7F, 0xAB, 0xCD))
+        srp = SRP.from_knx(raw)
+        assert srp.type == 0x7F
+        assert srp.type_code == 0x7F
+        assert srp.mandatory is mandatory
+        assert srp.data == bytes.fromhex("abcd")
+        assert len(srp) == 4
+        assert bytes(srp) == raw

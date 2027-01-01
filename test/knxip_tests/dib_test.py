@@ -168,7 +168,16 @@ class TestKNXIPDIB:
         assert dib.slots[IndividualAddress("4.0.8")].authorized
         assert not dib.slots[IndividualAddress("4.0.8")].free
 
-        assert dib.to_knx() == raw
+        # the reserved bits 15 to 3 are sent as 1
+        assert dib.to_knx() == (
+            b"\x24\x07\x00\xf8\x40\x01\xff\xfd\x40\x02\xff\xfd\x40\x03\xff\xfd"
+            b"\x40\x04\xff\xfd\x40\x05\xff\xfd\x40\x06\xff\xfd\x40\x07\xff\xfd"
+            b"\x40\x08\xff\xfe"
+        )
+        # and ignored when parsed
+        reparsed = DIBTunnelingInfo()
+        reparsed.from_knx(dib.to_knx())
+        assert reparsed.slots == dib.slots
 
     @pytest.mark.parametrize(
         "dib_class",
