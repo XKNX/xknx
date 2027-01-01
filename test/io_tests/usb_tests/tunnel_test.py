@@ -1031,6 +1031,104 @@ class TestUSBTunnel:
         with pytest.raises(CommunicationError, match="not connected"):
             await tunnel._send_tunnel_frame(b"\xf1")
 
+    async def test_failing_write_reconnects(self, fake_hid: FakeHIDModule) -> None:
+        """Test an interface that takes no reports any more is reconnected."""
+        tunnel = USBTunnel(
+            self.xknx,
+            cemi_received_callback=self.cemi_received,
+            auto_reconnect=True,
+            auto_reconnect_wait=0,
+        )
+        await tunnel.connect()
+        interface = fake_hid.interface
+        # reading goes on without an error
+        interface.write_result = -1
+        with pytest.raises(CommunicationError, match="returned -1"):
+            await tunnel.send_cemi(GROUP_WRITE)
+        assert self.states[-1][0] is XknxConnectionState.DISCONNECTED
+        with pytest.raises(CommunicationError, match="not connected"):
+            await tunnel.send_cemi(GROUP_WRITE)
+        # reconnecting fails while it takes none
+        await until(lambda: interface.open_count >= 3)
+        assert XknxConnectionState.CONNECTED not in [
+            state for state, _ in self.states[2:]
+        ]
+        interface.write_result = None
+        await until(lambda: self.states[-1][0] is XknxConnectionState.CONNECTED)
+        await tunnel.send_cemi(GROUP_WRITE)
+        await tunnel.stop_reconnect()
+        await tunnel.disconnect()
+        assert fake_hid.closed == interface.open_count
+
+    async def test_failing_write_without_reconnect(
+        self, fake_hid: FakeHIDModule, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Test an interface that takes no reports any more is closed without auto_reconnect."""
+        tunnel = self.tunnel()
+        await tunnel.connect()
+        fake_hid.interface.write_result = -1
+        with pytest.raises(CommunicationError, match="returned -1"):
+            await tunnel.send_cemi(GROUP_WRITE)
+        assert self.states[-1][0] is XknxConnectionState.DISCONNECTED
+        await until(lambda: fake_hid.closed == 1)
+        assert "did not take a report" in caplog.text
+        assert "auto_reconnect is disabled" in caplog.text
+        await tunnel.disconnect()
+        assert fake_hid.interface.open_count == 1
+
+    async def test_failing_write_to_lost_interface(
+        self, fake_hid: FakeHIDModule, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Test a write failing because the interface was lost meanwhile is no second loss."""
+        tunnel = USBTunnel(
+            self.xknx,
+            cemi_received_callback=self.cemi_received,
+            auto_reconnect=True,
+            auto_reconnect_wait=0,
+        )
+        await tunnel.connect()
+
+        async def write(device: HIDDevice, report: bytes) -> None:
+            # the reader thread noticed first
+            tunnel._device_lost()
+            raise CommunicationError("Writing failed")
+
+        with (
+            patch.object(HIDDevice, "write", write),
+            pytest.raises(CommunicationError, match="Writing failed"),
+        ):
+            await tunnel.send_cemi(GROUP_WRITE)
+        assert caplog.text.count("Lost connection") == 1
+        assert "did not take a report" not in caplog.text
+        reconnect_task = tunnel._reconnect_task
+        assert reconnect_task is not None
+        await until(lambda: self.states[-1][0] is XknxConnectionState.CONNECTED)
+        assert reconnect_task.done()
+        assert fake_hid.interface.open_count == 2
+        await tunnel.stop_reconnect()
+        await tunnel.disconnect()
+
+    async def test_failing_write_on_first_connect(
+        self, fake_hid: FakeHIDModule, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Test an interface that takes no reports fails the first connect, without a reconnect."""
+        fake_hid.interface.write_result = -1
+        tunnel = USBTunnel(
+            self.xknx,
+            cemi_received_callback=self.cemi_received,
+            auto_reconnect=True,
+            auto_reconnect_wait=0,
+        )
+        with (
+            caplog.at_level(logging.WARNING, logger="xknx.log"),
+            pytest.raises(CommunicationError, match="returned -1"),
+        ):
+            await tunnel.connect()
+        assert "did not take a report" not in caplog.text
+        assert tunnel._reconnect_task is None
+        assert fake_hid.interface.open_count == 1
+        assert fake_hid.closed == 1
+
     async def test_reconnect_survives_unexpected_errors(
         self, fake_hid: FakeHIDModule
     ) -> None:

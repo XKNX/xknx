@@ -1160,13 +1160,36 @@ class USBTunnel(Interface):
     ####################
 
     async def _write_frame(self, frame: USBTransferFrame) -> None:
-        """Write a KNX USB transfer frame."""
+        """
+        Write a KNX USB transfer frame.
+
+        An interface that doesn't take a report is reconnected like a lost one
+        (`_reconnect_after_loss()`): reading from it may go on without an error,
+        e.g. after the host slept, so nothing else would notice.
+        """
         async with self._send_lock:
             device = self._device
             if device is None or self._lost:
                 raise CommunicationError("KNX USB interface not connected")
-            for report in frame.to_reports():
-                await device.write(report)
+            reports = frame.to_reports()
+            try:
+                for report in reports:
+                    await device.write(report)
+            except CommunicationError:
+                self._write_failed(device)
+                raise
+
+    def _write_failed(self, device: HIDDevice) -> None:
+        """Handle an interface that didn't take a report."""
+        if device is not self._device or self._lost:
+            # closed or lost meanwhile
+            return
+        logger.log(
+            logging.WARNING if self._reconnect_on_loss else logging.DEBUG,
+            "KNX USB interface %s did not take a report",
+            self.device_info,
+        )
+        self._reconnect_after_loss()
 
     async def _send_tunnel_frame(self, raw: bytes) -> None:
         """Send a message in the EMI type in use."""
