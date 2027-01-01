@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncGenerator
+import logging
 from unittest.mock import AsyncMock, call, patch
 
 import pytest
@@ -147,6 +148,72 @@ async def test_ack_after_last_repetition(time_travel: EventLoopClockAdvancer) ->
     )
     xknx.management.process(response)
     assert await task == response
+
+    await conn.disconnect()
+
+
+async def test_request_timeout_keyword(
+    time_travel: EventLoopClockAdvancer,
+) -> None:
+    """Test that request() waits for the given timeout for the response."""
+    xknx = XKNX()
+    xknx.cemi_handler = AsyncMock()
+    ia = IndividualAddress("4.0.1")
+
+    conn = await xknx.management.connect(ia)
+    task = asyncio.create_task(
+        conn.request(
+            payload=apci.DeviceDescriptorRead(descriptor=0),
+            timeout=MANAGEMENT_CONNECTION_TIMEOUT + 4,
+        )
+    )
+    await asyncio.sleep(0)
+    xknx.management.process(
+        Telegram(
+            source_address=ia,
+            destination_address=xknx.current_address,
+            direction=TelegramDirection.INCOMING,
+            tpci=tpci.TAck(0),
+        )
+    )
+    await asyncio.sleep(0)
+    # past the default timeout the request is still waiting for its response
+    await time_travel(MANAGEMENT_CONNECTION_TIMEOUT + 1)
+    assert not task.done()
+    await time_travel(3)
+    with pytest.raises(ManagementConnectionTimeout):
+        await task
+
+    await conn.disconnect()
+
+
+async def test_ack_after_send_without_waiting_is_not_unexpected(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test a device ACKing a send_data(wait_for_ack=False) is not a warning."""
+    xknx = XKNX()
+    xknx.cemi_handler = AsyncMock()
+    ia = IndividualAddress("4.0.1")
+
+    conn = await xknx.management.connect(ia)
+    await conn.send_data(apci.Restart(), wait_for_ack=False)
+
+    def ack(sequence_number: int) -> Telegram:
+        return Telegram(
+            source_address=ia,
+            destination_address=xknx.current_address,
+            direction=TelegramDirection.INCOMING,
+            tpci=tpci.TAck(sequence_number),
+        )
+
+    with caplog.at_level(logging.WARNING, logger="xknx.management"):
+        # the ACK for the restart telegram (sequence number 0) is expected
+        xknx.management.process(ack(0))
+        assert not caplog.records
+        # a second ACK, and one for another sequence number, stay unexpected
+        xknx.management.process(ack(0))
+        xknx.management.process(ack(1))
+        assert len(caplog.records) == 2
 
     await conn.disconnect()
 

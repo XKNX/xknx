@@ -6,6 +6,13 @@ nav_order: 2
 
 # Changelog
 
+# Unreleased changes
+
+### Management
+
+- `P2PConnection.request()` takes a `timeout` keyword for waiting for the response, like `P2PConnectionless.request()` and `Broadcast.request()` already did - slow devices can be given longer than the default 6 seconds to answer.
+- An ACK a device sends for a telegram sent with `send_data(..., wait_for_ack=False)` (e.g. `A_Restart` from `dm_restart`) is no longer logged as "Received unexpected ACK/NAK".
+
 # 4.2.0 Programming mode and device fixes 2026-12-26
 
 ### Protocol
