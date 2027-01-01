@@ -56,6 +56,9 @@ class FakeInterface:
         self.properties: dict[tuple[int, int], bytes] = dict(SPACELOGIC_PROPERTIES)
         # features the interface doesn't answer
         self.silent_features: set[int] = set()
+        # answers to the first requests for the supported EMI types, like an
+        # interface just plugged in (None: not answered)
+        self.first_emi_type_answers: list[bytes | None] = []
         # set the active EMI type when it is set (False: ignore Set)
         self.accepts_emi_set = True
         # answer requests at all
@@ -129,12 +132,22 @@ class FakeInterface:
         if frame.protocol == ProtocolID.BUS_ACCESS_SERVER_FEATURE:
             feature = frame.body[0]
             if frame.service == DeviceFeatureService.GET:
-                if feature in self.features and feature not in self.silent_features:
+                answer = (
+                    self.features.get(feature)
+                    if feature not in self.silent_features
+                    else None
+                )
+                if (
+                    feature == DeviceFeature.SUPPORTED_EMI_TYPE
+                    and self.first_emi_type_answers
+                ):
+                    answer = self.first_emi_type_answers.pop(0)
+                if answer is not None:
                     self.send_frame(
                         device_feature_frame(
                             DeviceFeatureService.RESPONSE,
                             DeviceFeature(feature),
-                            self.features[feature],
+                            answer,
                         )
                     )
             elif (

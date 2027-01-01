@@ -19,6 +19,11 @@ TRANSFER_HEADER_LENGTH: Final = 8
 
 # KNX v01.03.04 - Basic and System Components - Couplers 09.03 - §3.5.3.2.1
 DEVICE_FEATURE_GET_TIMEOUT: Final = 1.0
+# An interface just plugged in may report no EMI type or not answer at all until it
+# is ready - seen with the Gira KNX-USB Data Interface 135E:0022 for up to 1.3 s
+# after it was enumerated. It is asked again for this long, with this pause.
+SUPPORTED_EMI_TYPE_TIMEOUT: Final = 3.0
+SUPPORTED_EMI_TYPE_RETRY_WAIT: Final = 0.1
 
 # Device Descriptor Type 0 (mask version) of the stand-alone USB interfaces whose own
 # individual address is in the cEMI Server Object (PID_CEMI_SERVER_SNA,

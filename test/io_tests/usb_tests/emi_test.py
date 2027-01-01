@@ -39,6 +39,8 @@ def short_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
     """Don't wait long for answers the fake interface doesn't give."""
     monkeypatch.setattr(usb_tunnel, "DEVICE_FEATURE_GET_TIMEOUT", 0.2)
     monkeypatch.setattr(usb_tunnel, "LOCAL_MANAGEMENT_TIMEOUT", 0.2)
+    monkeypatch.setattr(usb_tunnel, "SUPPORTED_EMI_TYPE_TIMEOUT", 0.3)
+    monkeypatch.setattr(usb_tunnel, "SUPPORTED_EMI_TYPE_RETRY_WAIT", 0.01)
 
 
 def _tunnel(

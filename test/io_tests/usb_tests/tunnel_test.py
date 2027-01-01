@@ -86,6 +86,16 @@ def _unplug_on(interface: FakeInterface, request_frame: bytes) -> threading.Even
     return unplugged
 
 
+def _emi_type_requests(interface: FakeInterface) -> int:
+    """Return how often the host asked for the supported EMI types."""
+    return sum(
+        frame.protocol == ProtocolID.BUS_ACCESS_SERVER_FEATURE
+        and frame.service == DeviceFeatureService.GET
+        and frame.body[0] == DeviceFeature.SUPPORTED_EMI_TYPE
+        for frame in interface.written
+    )
+
+
 USB_KEYRING = (
     Path(__file__).parents[2] / "secure_tests" / "resources" / "DataSecure_usb.knxkeys"
 )
@@ -96,6 +106,8 @@ def short_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
     """Don't wait long for answers the fake interface doesn't give."""
     monkeypatch.setattr(usb_tunnel, "DEVICE_FEATURE_GET_TIMEOUT", 0.2)
     monkeypatch.setattr(usb_tunnel, "LOCAL_MANAGEMENT_TIMEOUT", 0.2)
+    monkeypatch.setattr(usb_tunnel, "SUPPORTED_EMI_TYPE_TIMEOUT", 0.3)
+    monkeypatch.setattr(usb_tunnel, "SUPPORTED_EMI_TYPE_RETRY_WAIT", 0.01)
 
 
 class TestUSBTunnel:
@@ -301,6 +313,121 @@ class TestUSBTunnel:
         fake_hid.interface.silent_features.add(DeviceFeature.SUPPORTED_EMI_TYPE)
         with pytest.raises(CommunicationError, match="did not answer"):
             await self.tunnel().connect()
+
+    @pytest.mark.parametrize("first_answer", [b"\x00\x00", None])
+    async def test_emi_type_asked_again(
+        self, fake_hid: FakeHIDModule, first_answer: bytes | None
+    ) -> None:
+        """Test an interface not ready yet is asked again for its EMI types."""
+        interface = fake_hid.interface
+        interface.first_emi_type_answers = [first_answer]
+        tunnel = self.tunnel()
+        await tunnel.connect()
+        assert tunnel.info is not None
+        assert tunnel.info.supported_emi_types == SupportedEMIType.CEMI
+        assert _emi_type_requests(interface) == 2
+        assert interface.open_count == 1
+        assert self.states[-1][0] is XknxConnectionState.CONNECTED
+        await tunnel.disconnect()
+
+    async def test_emi_type_late_answer(self, fake_hid: FakeHIDModule) -> None:
+        """Test a late answer without an EMI type to an earlier request."""
+        interface = fake_hid.interface
+        interface.first_emi_type_answers = [None, b"\x00\x00"]
+        handle = interface._handle
+
+        def answer_late(frame: USBTransferFrame) -> None:
+            if _emi_type_requests(interface) == 2 and frame.body[:1] == bytes(
+                (DeviceFeature.SUPPORTED_EMI_TYPE,)
+            ):
+                # the answer to the first request comes with the one to the second
+                interface.send_frame(
+                    device_feature_frame(
+                        DeviceFeatureService.RESPONSE,
+                        DeviceFeature.SUPPORTED_EMI_TYPE,
+                        b"\x00\x00",
+                    )
+                )
+            handle(frame)
+
+        interface._handle = answer_late  # type: ignore[method-assign]
+        tunnel = self.tunnel()
+        await tunnel.connect()
+        assert tunnel.info is not None
+        assert tunnel.info.supported_emi_types == SupportedEMIType.CEMI
+        assert _emi_type_requests(interface) == 3
+        await tunnel.disconnect()
+
+    async def test_emi_type_never_reported(self, fake_hid: FakeHIDModule) -> None:
+        """Test asking again for the EMI types ends."""
+        interface = fake_hid.interface
+        interface.features[DeviceFeature.SUPPORTED_EMI_TYPE] = b"\x00\x00"
+        with pytest.raises(CommunicationError, match="supports no EMI type"):
+            await self.tunnel().connect()
+        assert _emi_type_requests(interface) > 2
+        assert interface.open_count == 1
+        assert fake_hid.closed == 1
+
+    async def test_emi_type_not_asked_again_when_lost(
+        self, fake_hid: FakeHIDModule, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Test a lost interface is not asked again for its EMI types."""
+        monkeypatch.setattr(usb_tunnel, "SUPPORTED_EMI_TYPE_TIMEOUT", 5)
+        monkeypatch.setattr(usb_tunnel, "SUPPORTED_EMI_TYPE_RETRY_WAIT", 0.05)
+        interface = fake_hid.interface
+        interface.features[DeviceFeature.SUPPORTED_EMI_TYPE] = b"\x00\x00"
+        task = asyncio.create_task(self.tunnel().connect())
+        await until(lambda: _emi_type_requests(interface) >= 2)
+        interface.unplugged.set()
+        with pytest.raises(CommunicationError):
+            async with asyncio.timeout(1):
+                await task
+        asked = _emi_type_requests(interface)
+        await asyncio.sleep(0.15)
+        assert _emi_type_requests(interface) == asked
+        assert fake_hid.closed == 1
+
+    async def test_emi_type_not_asked_again_when_write_fails(
+        self, fake_hid: FakeHIDModule, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Test an interface that takes no report is not asked again."""
+        monkeypatch.setattr(usb_tunnel, "SUPPORTED_EMI_TYPE_TIMEOUT", 5)
+        interface = fake_hid.interface
+        writes = 0
+        write = interface.write
+
+        def failing_write(report: bytes) -> int:
+            nonlocal writes
+            writes += 1
+            return -1
+
+        interface.write = failing_write  # type: ignore[method-assign]
+        with pytest.raises(CommunicationError, match="returned -1"):
+            async with asyncio.timeout(1):
+                await self.tunnel().connect()
+        interface.write = write  # type: ignore[method-assign]
+        assert writes == 1
+        assert fake_hid.closed == 1
+
+    async def test_disconnect_while_asking_again(
+        self, fake_hid: FakeHIDModule, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Test disconnecting while the interface is asked again for its EMI types."""
+        monkeypatch.setattr(usb_tunnel, "SUPPORTED_EMI_TYPE_TIMEOUT", 5)
+        monkeypatch.setattr(usb_tunnel, "SUPPORTED_EMI_TYPE_RETRY_WAIT", 0.05)
+        interface = fake_hid.interface
+        interface.features[DeviceFeature.SUPPORTED_EMI_TYPE] = b"\x00\x00"
+        tunnel = self.tunnel()
+        task = asyncio.create_task(tunnel.connect())
+        await until(lambda: _emi_type_requests(interface) >= 2)
+        async with asyncio.timeout(0.5):
+            await tunnel.disconnect()
+            with pytest.raises(CommunicationError):
+                await task
+        asked = _emi_type_requests(interface)
+        await asyncio.sleep(0.15)
+        assert _emi_type_requests(interface) == asked
+        assert fake_hid.closed == 1
 
     async def test_optional_values_missing(self, fake_hid: FakeHIDModule) -> None:
         """Test an interface without the optional features and properties."""

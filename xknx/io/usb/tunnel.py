@@ -60,6 +60,8 @@ from .const import (
     CEMI_SERVER_ADDRESS_MASKS,
     DEVICE_FEATURE_GET_TIMEOUT,
     EMIID,
+    SUPPORTED_EMI_TYPE_RETRY_WAIT,
+    SUPPORTED_EMI_TYPE_TIMEOUT,
     CommunicationMode,
     DeviceFeature,
     DeviceFeatureService,
@@ -472,12 +474,45 @@ class USBTunnel(Interface):
         )
 
     async def _get_supported_emi_types(self) -> SupportedEMIType:
-        """Get the EMI types the interface supports."""
-        data = await self._feature_get(DeviceFeature.SUPPORTED_EMI_TYPE)
-        return SupportedEMIType(
-            int.from_bytes(data, "big")
-            & (SupportedEMIType.EMI1 | SupportedEMIType.EMI2 | SupportedEMIType.CEMI)
-        )
+        """
+        Get the EMI types the interface supports.
+
+        An interface just plugged in may report none or not answer until it is
+        ready (seen with the Gira KNX-USB Data Interface 135E:0022): it is asked
+        again for `SUPPORTED_EMI_TYPE_TIMEOUT`, unless it was lost or closed.
+        """
+        loop = asyncio.get_running_loop()
+        device = self._device
+        deadline = loop.time() + SUPPORTED_EMI_TYPE_TIMEOUT
+        while True:
+            try:
+                data = await self._feature_get(DeviceFeature.SUPPORTED_EMI_TYPE)
+            except CommunicationError:
+                if self._gone(device) or loop.time() >= deadline:
+                    raise
+                reported = "did not answer"
+            else:
+                supported = SupportedEMIType(
+                    int.from_bytes(data, "big")
+                    & (
+                        SupportedEMIType.EMI1
+                        | SupportedEMIType.EMI2
+                        | SupportedEMIType.CEMI
+                    )
+                )
+                if supported or loop.time() >= deadline:
+                    return supported
+                reported = f"reports no EMI type ({data.hex()})"
+            logger.debug(
+                "KNX USB interface %s %s - asking again", self.device_info, reported
+            )
+            await asyncio.sleep(SUPPORTED_EMI_TYPE_RETRY_WAIT)
+            if self._gone(device):
+                raise CommunicationError("KNX USB interface not connected")
+
+    def _gone(self, device: HIDDevice | None) -> bool:
+        """Return whether this open interface was lost or closed meanwhile."""
+        return self._lost or self._device is not device
 
     async def _activate_emi_type(self, supported: SupportedEMIType) -> None:
         """
