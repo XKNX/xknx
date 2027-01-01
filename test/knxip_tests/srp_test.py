@@ -54,6 +54,19 @@ class TestKNXIPSRP:
             SRP.from_knx(bytes.fromhex("08"))
 
     @pytest.mark.parametrize(
+        "raw",
+        [
+            bytes.fromhex("03 83 04"),  # service family without version
+            bytes.fromhex("04 82 01 02"),  # MAC address of 2 octets
+            bytes.fromhex("02 04"),  # request for DIBs without a DIB type
+        ],
+    )
+    def test_payload_not_matching_type_from_knx_raises(self, raw: bytes) -> None:
+        """Test from_knx with a payload size that doesn't match the SRP type raises."""
+        with pytest.raises(CouldNotParseKNXIP):
+            SRP.from_knx(raw)
+
+    @pytest.mark.parametrize(
         ("srp", "expected_bytes"),
         [
             (
