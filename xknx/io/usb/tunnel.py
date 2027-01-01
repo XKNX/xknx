@@ -194,6 +194,7 @@ class USBTunnel(Interface):
         "_identify",
         "_info",
         "_last_request_source",
+        "_lost",
         "_memory",
         "_original_system_status",
         "_properties",
@@ -283,6 +284,8 @@ class USBTunnel(Interface):
         self._identify: _PendingRequests[None, int] = _PendingRequests()
         self._info: USBInterfaceInfo | None = None
         self._last_request_source: IndividualAddress | None = None
+        # the open interface stopped answering: nothing is written to it any more
+        self._lost = False
         self._memory: _PendingRequests[int, bytes] = _PendingRequests()
         self._original_system_status: int | None = None
         self._properties: _PendingRequests[_PropertyKey, CEMIFrame] = _PendingRequests()
@@ -375,6 +378,7 @@ class USBTunnel(Interface):
             report_received=self._report_received,
             connection_lost=self._device_lost,
         )
+        self._lost = False
         await self._device.open()
         # another backend's path when the interface was opened through that one
         self.device_info = self._device.info
@@ -437,6 +441,10 @@ class USBTunnel(Interface):
                 await self._switch_back()
                 raise
             max_apdu_length = emi.MAX_APDU_LENGTH
+        if self._lost:
+            # an answer missing since then was taken for a value the interface
+            # doesn't have: the setup only looks complete
+            raise CommunicationError("KNX USB interface was lost during the setup")
         self._check_individual_address(individual_address)
         self.xknx.current_address = individual_address or IndividualAddress(0)
 
@@ -988,9 +996,15 @@ class USBTunnel(Interface):
         Fail pending requests and start reconnecting.
 
         Only once connected: a lost interface during the first connect fails that
-        connect.
+        connect. A setup running after a reset is stopped: the reconnect sets the
+        interface up.
         """
+        self._lost = True
         self._prepare_disconnect()
+        if self._setup_task is not None and (
+            self._setup_task is not asyncio.current_task()
+        ):
+            self._setup_task.cancel()
         if self._reconnect_on_loss and self._reconnect_task is None:
 
             def _reconnect_task_cleanup(_: asyncio.Task[None]) -> None:
@@ -1149,7 +1163,7 @@ class USBTunnel(Interface):
         """Write a KNX USB transfer frame."""
         async with self._send_lock:
             device = self._device
-            if device is None:
+            if device is None or self._lost:
                 raise CommunicationError("KNX USB interface not connected")
             for report in frame.to_reports():
                 await device.write(report)

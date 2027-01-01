@@ -66,6 +66,24 @@ def _group_write(source: IndividualAddress) -> CEMIFrame:
 
 
 GROUP_WRITE = _group_write(IndividualAddress("1.0.2"))
+
+
+def _unplug_on(interface: FakeInterface, request_frame: bytes) -> threading.Event:
+    """Unplug the simulated interface once, when it gets a request with this body."""
+    unplugged = threading.Event()
+    handle = interface._handle
+
+    def unplug(frame: USBTransferFrame) -> None:
+        if frame.body == request_frame and not unplugged.is_set():
+            unplugged.set()
+            interface.unplugged.set()
+            return
+        handle(frame)
+
+    interface._handle = unplug  # type: ignore[method-assign]
+    return unplugged
+
+
 USB_KEYRING = (
     Path(__file__).parents[2] / "secure_tests" / "resources" / "DataSecure_usb.knxkeys"
 )
@@ -670,6 +688,86 @@ class TestUSBTunnel:
         await asyncio.sleep(0.05)
         assert interface.open_count == 1
         assert fake_hid.closed == 1
+
+    @pytest.mark.parametrize(
+        ("request_frame", "error"),
+        [
+            # Device Feature Get "manufacturer code": more requests follow
+            (b"\x04", "not connected"),
+            # M_PropRead.req of PID_MAX_APDU_LENGTH: the last request of the setup
+            (bytes.fromhex("fc000001381001"), "lost during the setup"),
+        ],
+    )
+    async def test_lost_during_optional_request_of_first_connect(
+        self, fake_hid: FakeHIDModule, request_frame: bytes, error: str
+    ) -> None:
+        """Test an interface lost while an answer it may not give is awaited fails the connect."""
+        interface = fake_hid.interface
+        _unplug_on(interface, request_frame)
+        tunnel = USBTunnel(
+            self.xknx,
+            cemi_received_callback=self.cemi_received,
+            auto_reconnect=True,
+            auto_reconnect_wait=0,
+        )
+        with pytest.raises(CommunicationError, match=error):
+            await tunnel.connect()
+        assert interface.written[-1].body == request_frame
+        assert tunnel._reconnect_task is None
+        assert self.states[-1][0] is XknxConnectionState.DISCONNECTED
+        assert interface.open_count == 1
+        assert fake_hid.closed == 1
+
+    async def test_lost_during_optional_request_of_reconnect(
+        self, fake_hid: FakeHIDModule
+    ) -> None:
+        """Test an interface lost at the end of a reconnect's setup is reconnected again."""
+        tunnel = USBTunnel(
+            self.xknx,
+            cemi_received_callback=self.cemi_received,
+            auto_reconnect=True,
+            auto_reconnect_wait=0,
+        )
+        await tunnel.connect()
+        interface = fake_hid.interface
+        interface.unplugged.set()
+        await until(lambda: self.states[-1][0] is XknxConnectionState.DISCONNECTED)
+        unplugged = _unplug_on(interface, bytes.fromhex("fc000001381001"))
+        interface.unplugged.clear()
+        # lost again while the reconnect reads PID_MAX_APDU_LENGTH
+        await until(lambda: unplugged.is_set() and tunnel._lost)
+        assert not tunnel._established
+        interface.unplugged.clear()
+        await until(lambda: self.states[-1][0] is XknxConnectionState.CONNECTED)
+        assert interface.open_count == 3
+        assert tunnel._device is not None
+        assert tunnel._device._reader is not None
+        assert tunnel._device._reader.is_alive()
+        await tunnel.send_cemi(GROUP_WRITE)
+        await tunnel.stop_reconnect()
+        await tunnel.disconnect()
+
+    async def test_lost_during_setup_after_reset(self, fake_hid: FakeHIDModule) -> None:
+        """Test an interface lost while it is set up again after a reset is reconnected."""
+        tunnel = USBTunnel(
+            self.xknx,
+            cemi_received_callback=self.cemi_received,
+            auto_reconnect=True,
+            auto_reconnect_wait=0,
+        )
+        await tunnel.connect()
+        interface = fake_hid.interface
+        unplugged = _unplug_on(interface, bytes.fromhex("fc000001381001"))
+        interface.reset()
+        await until(lambda: unplugged.is_set() and tunnel._lost)
+        # the setup doesn't go on beside the reconnect
+        await until(lambda: tunnel._setup_task is None)
+        assert not tunnel._established
+        interface.unplugged.clear()
+        await until(lambda: self.states[-1][0] is XknxConnectionState.CONNECTED)
+        assert interface.open_count == 2
+        await tunnel.stop_reconnect()
+        await tunnel.disconnect()
 
     async def test_comm_mode_refused(self, fake_hid: FakeHIDModule) -> None:
         """Test an interface refusing the data link layer."""
