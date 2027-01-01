@@ -656,6 +656,16 @@ def test_unspecified_error_code_roundtrip() -> None:
     assert frame.to_knx() == raw
 
 
+@pytest.mark.parametrize("message_code", [0xFB, 0xF5])
+def test_access_denied_error_code(message_code: int) -> None:
+    """Test the error code of a property access denied because of enabled security."""
+    raw = get_prop(message_code, 0x0008, 1, 57, 0, 1, [0x0B])
+    frame = CEMIFrame.from_knx(raw)
+    assert isinstance(frame.data, (CEMIMPropReadResponse, CEMIMPropWriteResponse))
+    assert frame.data.error_code is CEMIErrorCode.CEMI_ERROR_ACCESS_DENIED
+    assert frame.to_knx() == raw
+
+
 @pytest.mark.parametrize(
     "raw,err_msg",
     [
