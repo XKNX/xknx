@@ -24,6 +24,7 @@ from xknx.remote_value import (
     RemoteValueTemp,
 )
 from xknx.remote_value.remote_value_setpoint_shift import SetpointShiftMode
+from xknx.telegram.address import GroupAddress, InternalGroupAddress
 
 from .climate_mode import ClimateMode
 from .device import Device, DeviceCallbackType
@@ -85,6 +86,16 @@ class Climate(Device):
         self.setpoint_shift_min = setpoint_shift_min
         self.setpoint_shift_max = setpoint_shift_max
         self.temperature_step = temperature_step
+        # Base temperature as the bus last reported it: derived from a target
+        # temperature and the setpoint shift in force at that moment. A shift
+        # change alone does not move it, because the target may still belong to
+        # the old base.
+        self._base_temperature: float | None = None
+        # Targets of requests that could not be set locally. A target report
+        # matching one answers it; a different new target means the bus moved
+        # the base under us. The base these requests were built on stays in
+        # `_base_temperature` until that happens.
+        self._pending_targets: list[float] = []
 
         self.temperature = RemoteValueTemp(
             xknx,
@@ -306,13 +317,13 @@ class Climate(Device):
         As this value is usually not available via KNX, we have to derive this from the current
         target temperature and the current set point shift.
         """
-        # implies self.initialized_for_setpoint_shift_calculations in a mypy compatible way:
         if (
-            self.target_temperature.value is not None
+            self._base_temperature is None
+            and self.target_temperature.value is not None
             and self._setpoint_shift.value is not None
         ):
             return self.target_temperature.value - self._setpoint_shift.value
-        return None
+        return self._base_temperature
 
     @property
     def setpoint_shift(self) -> float | None:
@@ -337,10 +348,17 @@ class Climate(Device):
             offset, self.setpoint_shift_min, self.setpoint_shift_max
         )
         base_temperature = self.base_temperature
+        if base_temperature is not None:
+            # From here on only a target report moves it.
+            self._base_temperature = base_temperature
         self._setpoint_shift.set(validated_offset)
         # broadcast new target temperature and set internally
         if self.target_temperature.writable and base_temperature is not None:
             self.target_temperature.set(base_temperature + validated_offset)
+        elif base_temperature is not None:
+            # Without a writable target the local target stays old until the
+            # feedback arrives, so remember the target this shift asks for.
+            self._pending_targets.append(base_temperature + validated_offset)
 
     @property
     def target_temperature_max(self) -> float | None:
@@ -377,10 +395,72 @@ class Climate(Device):
         """Return current horizontal swing state."""
         return self.horizontal_swing.value
 
+    def _update_base_temperature(self, target_changed: bool) -> None:
+        """Take the base from a target temperature the bus reported."""
+        target_temperature = self.target_temperature.value
+        setpoint_shift = self._setpoint_shift.value
+        if target_temperature is None or setpoint_shift is None:
+            return
+        tolerance = self.temperature_step / 2 + 1e-9
+        for index, expected_target in enumerate(self._pending_targets):
+            # The DPT shift is quantised, so the reported target can be off by
+            # half a step at most.
+            if abs(target_temperature - expected_target) <= tolerance:
+                # This answer also means the older requests were answered; the
+                # base they were built on is still the current one.
+                del self._pending_targets[: index + 1]
+                return
+        if self._pending_targets and not target_changed:
+            # A cyclic send or read response repeating the old target is not
+            # an answer to a pending request and does not move the base.
+            return
+        if not target_changed and self._base_temperature is not None:
+            return
+        self._pending_targets.clear()
+        self._base_temperature = target_temperature - setpoint_shift
+
+    def _latch_base_temperature(self, setpoint_shift: float | None) -> None:
+        """Take the base from the target and the shift that was in force."""
+        if self.target_temperature.value is None or setpoint_shift is None:
+            return
+        self._base_temperature = self.target_temperature.value - setpoint_shift
+
     def process_group_write(self, telegram: GroupValueTelegram) -> None:
-        """Process incoming and outgoing GROUP WRITE telegram."""
+        """Process incoming or outgoing GROUP WRITE telegram."""
+        previous_setpoint_shift = self._setpoint_shift.value
+        previous_target_temperature = self.target_temperature.value
+        target_temperature_telegram = False
+        setpoint_shift_telegram = False
         for remote_value in self._iter_remote_values():
-            remote_value.process(telegram)
+            if not remote_value.process(telegram):
+                continue
+            if remote_value is self.target_temperature:
+                target_temperature_telegram = True
+            elif remote_value is self._setpoint_shift:
+                setpoint_shift_telegram = True
+        # A target report can move the base while the target itself stays the
+        # same; pass whether it changed so a repeated old target is told apart.
+        if target_temperature_telegram:
+            self._update_base_temperature(
+                previous_target_temperature != self.target_temperature.value
+            )
+        elif setpoint_shift_telegram:
+            destination = telegram.destination_address
+            is_shift_state = isinstance(
+                destination, GroupAddress | InternalGroupAddress
+            ) and self._setpoint_shift.is_state_address(destination)
+            if is_shift_state:
+                if previous_setpoint_shift != self._setpoint_shift.value:
+                    # A shift report that differs from the one in force was
+                    # written by the bus (mode change, clamp), not echoed from
+                    # our own request: re-derive the base from the current
+                    # target and shift.
+                    self._pending_targets.clear()
+                    self._latch_base_temperature(self._setpoint_shift.value)
+            elif self._base_temperature is None:
+                # The target may have arrived first, with no shift to derive the
+                # base from. This target belongs to the previous shift.
+                self._latch_base_temperature(previous_setpoint_shift)
 
         if self.mode is not None:
             self.mode.process_group_write(telegram)

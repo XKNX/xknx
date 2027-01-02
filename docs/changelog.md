@@ -8,6 +8,10 @@ nav_order: 2
 
 # 4.2.0 Programming mode and device fixes 2026-12-26
 
+### Bugfixes
+
+- Climate: keep the base temperature from a target report, so a target change before the previous feedback arrives no longer sends the wrong setpoint shift. A shift report from the actuator (mode change, clamp) re-derives it, and a repeated old target leaves it unchanged.
+
 ### Protocol
 
 - Decode and serialize negative `FunctionPropertyStateResponse` messages without return code and data (KNX v02.01.01 - Application Layer 03.03.07 - §3.4.7.3). A missing return code is represented as `None`, distinct from success (`0`).

@@ -1478,6 +1478,281 @@ class TestClimate:
             payload=GroupValueWrite(DPTArray((0x01, 0x5E))),
         )  # +3.5
 
+    async def test_target_temperature_step_mode_9002_without_target_feedback(
+        self,
+    ) -> None:
+        """Test a second target request before the target feedback arrived."""
+
+        xknx = XKNX()
+        climate = Climate(
+            xknx,
+            name="TestClimate",
+            group_address_target_temperature_state="1/2/2",
+            group_address_setpoint_shift="1/2/3",
+            setpoint_shift_mode=SetpointShiftMode.DPT9002,
+            setpoint_shift_max=10,
+            setpoint_shift_min=-10,
+        )
+        xknx.devices.async_add(climate)
+
+        # base temperature is 20 °C
+        climate.target_temperature.process(
+            Telegram(
+                destination_address=GroupAddress("1/2/2"),
+                payload=GroupValueWrite(DPT2ByteFloat().to_knx(20.00)),
+            )
+        )
+        await climate.set_setpoint_shift(0)
+        xknx.devices.process(xknx.telegrams.get_nowait())
+        assert climate.base_temperature == 20.00
+
+        # 20.5 °C = +0.5 °C over the base
+        await climate.set_target_temperature(20.50)
+        _telegram = xknx.telegrams.get_nowait()
+        assert DPT2ByteFloat().from_knx(_telegram.payload.value) == pytest.approx(0.5)
+        xknx.devices.process(_telegram)
+        # the target state is read only, so the requested target did not arrive yet
+        assert climate.target_temperature.value == 20.00
+
+        # 21.0 °C = +1.0 °C over the same base, not +1.5 °C over a base derived
+        # from the new shift and the old target
+        await climate.set_target_temperature(21.00)
+        _telegram = xknx.telegrams.get_nowait()
+        assert DPT2ByteFloat().from_knx(_telegram.payload.value) == pytest.approx(1.0)
+        xknx.devices.process(_telegram)
+
+        # a target feedback that answers none of the requests came from a base
+        # the bus changed under us: 21.5 °C with a shift of +1.0 °C gives 20.5 °C
+        xknx.devices.process(
+            Telegram(
+                destination_address=GroupAddress("1/2/2"),
+                payload=GroupValueWrite(DPT2ByteFloat().to_knx(21.50)),
+            )
+        )
+        assert climate.base_temperature == pytest.approx(20.50)
+
+    def _add_climate(self, xknx: XKNX) -> Climate:
+        """Add a climate whose target state and setpoint shift are read only."""
+        climate = Climate(
+            xknx,
+            name="TestClimate",
+            group_address_target_temperature_state="1/2/2",
+            group_address_setpoint_shift="1/2/3",
+            setpoint_shift_mode=SetpointShiftMode.DPT9002,
+            setpoint_shift_max=10,
+            setpoint_shift_min=-10,
+        )
+        xknx.devices.async_add(climate)
+        return climate
+
+    def _add_climate_with_shift_state(
+        self, xknx: XKNX, *, temperature_step: float = 0.1
+    ) -> Climate:
+        """Add a climate whose shift state is a separate read-only address."""
+        climate = Climate(
+            xknx,
+            name="TestClimate",
+            group_address_target_temperature_state="1/2/2",
+            group_address_setpoint_shift="1/2/3",
+            group_address_setpoint_shift_state="1/2/4",
+            setpoint_shift_mode=SetpointShiftMode.DPT9002,
+            setpoint_shift_max=10,
+            setpoint_shift_min=-10,
+            temperature_step=temperature_step,
+        )
+        xknx.devices.async_add(climate)
+        return climate
+
+    def _climate_with_base(self, xknx: XKNX, base_temperature: float) -> Climate:
+        """Add a climate whose target state is read only, with a known base."""
+        climate = self._add_climate(xknx)
+        self._set_shift(xknx, 0)
+        self._set_target(xknx, base_temperature)
+        return climate
+
+    def _set_target(self, xknx: XKNX, target_temperature: float) -> None:
+        xknx.devices.process(
+            Telegram(
+                destination_address=GroupAddress("1/2/2"),
+                payload=GroupValueWrite(DPT2ByteFloat().to_knx(target_temperature)),
+            )
+        )
+
+    def _set_shift(self, xknx: XKNX, setpoint_shift: float) -> None:
+        xknx.devices.process(
+            Telegram(
+                destination_address=GroupAddress("1/2/3"),
+                payload=GroupValueWrite(DPT2ByteFloat().to_knx(setpoint_shift)),
+            )
+        )
+
+    def _set_shift_state(self, xknx: XKNX, setpoint_shift: float) -> None:
+        xknx.devices.process(
+            Telegram(
+                destination_address=GroupAddress("1/2/4"),
+                payload=GroupValueWrite(DPT2ByteFloat().to_knx(setpoint_shift)),
+            )
+        )
+
+    def _sent_shift(self, xknx: XKNX) -> float:
+        telegram = xknx.telegrams.get_nowait()
+        assert telegram.destination_address == GroupAddress("1/2/3")
+        # the bus echoes the write, which is what updates the local shift
+        xknx.devices.process(telegram)
+        return DPT2ByteFloat().from_knx(telegram.payload.value)
+
+    async def test_base_temperature_kept_on_a_late_target_feedback(self) -> None:
+        """A feedback for an older request does not move the base."""
+        xknx = XKNX()
+        climate = self._climate_with_base(xknx, 21.00)
+
+        await climate.set_target_temperature(21.50)
+        assert self._sent_shift(xknx) == pytest.approx(0.50)
+        await climate.set_target_temperature(22.00)
+        assert self._sent_shift(xknx) == pytest.approx(1.00)
+
+        # the answer to the first request arrives while the second one waits
+        self._set_target(xknx, 21.50)
+
+        await climate.set_target_temperature(22.50)
+        # 1.5 °C over the 21.0 °C base, not 2.0 °C over 20.5 °C
+        assert self._sent_shift(xknx) == pytest.approx(1.50)
+        assert climate.base_temperature == pytest.approx(21.00)
+
+    async def test_base_temperature_kept_on_a_foreign_setpoint_shift(self) -> None:
+        """A shift written by another system does not move the base."""
+        xknx = XKNX()
+        climate = self._climate_with_base(xknx, 21.00)
+
+        # a wall panel writes the shift, the target still reports the old base
+        self._set_shift(xknx, 1.00)
+        assert climate.base_temperature == pytest.approx(21.00)
+
+        await climate.set_target_temperature(21.50)
+        assert self._sent_shift(xknx) == pytest.approx(0.50)
+
+    async def test_base_temperature_kept_when_the_target_is_reported_first(
+        self,
+    ) -> None:
+        """A foreign shift does not move the base when the target was read first."""
+        xknx = XKNX()
+        climate = self._add_climate(xknx)
+        # the sync reads the target before the shift; one shift value alone
+        # cannot say which shift the target belonged to, so the base latches
+        # from the next shift with the previous value
+        self._set_target(xknx, 21.00)
+        self._set_shift(xknx, 0)
+        self._set_shift(xknx, 1.00)
+        assert climate.base_temperature == pytest.approx(21.00)
+
+        await climate.set_target_temperature(21.50)
+        assert self._sent_shift(xknx) == pytest.approx(0.50)
+
+    async def test_base_temperature_follows_a_shift_reset_after_a_mode_change(
+        self,
+    ) -> None:
+        """The base follows a shift reset when the target report comes first."""
+        xknx = XKNX()
+        climate = self._add_climate_with_shift_state(xknx)
+        self._set_target(xknx, 22.00)
+        self._set_shift_state(xknx, 1.00)
+        assert climate.base_temperature == pytest.approx(21.00)
+
+        # the actuator switches to standby: base 19, shift reset to 0, and the
+        # target state arrives before the shift state
+        self._set_target(xknx, 19.00)
+        self._set_shift_state(xknx, 0.00)
+        assert climate.base_temperature == pytest.approx(19.00)
+
+        await climate.set_target_temperature(20.00)
+        assert self._sent_shift(xknx) == pytest.approx(1.00)
+
+    async def test_base_temperature_follows_a_mode_change_while_a_request_waits(
+        self,
+    ) -> None:
+        """A mode change that repeats the target still moves the base."""
+        xknx = XKNX()
+        climate = self._add_climate_with_shift_state(xknx)
+        self._set_target(xknx, 22.00)
+        self._set_shift_state(xknx, 1.00)
+        assert climate.base_temperature == pytest.approx(21.00)
+
+        await climate.set_target_temperature(23.00)
+        assert self._sent_shift(xknx) == pytest.approx(2.00)
+
+        # the actuator changes mode: base 22, shift reset to 0, target stays 22
+        self._set_target(xknx, 22.00)
+        self._set_shift_state(xknx, 0.00)
+        assert climate.base_temperature == pytest.approx(22.00)
+
+        await climate.set_target_temperature(21.00)
+        assert self._sent_shift(xknx) == pytest.approx(-1.00)
+
+    async def test_base_temperature_follows_a_clamped_shift(self) -> None:
+        """The base follows the shift the actuator reports after clamping."""
+        xknx = XKNX()
+        climate = self._add_climate_with_shift_state(xknx, temperature_step=0.5)
+        self._set_target(xknx, 21.00)
+        self._set_shift_state(xknx, 0.00)
+
+        await climate.set_target_temperature(26.00)
+        assert self._sent_shift(xknx) == pytest.approx(5.00)
+        # the actuator clamps the shift to +3 and reports the target first
+        self._set_target(xknx, 24.00)
+        self._set_shift_state(xknx, 3.00)
+        assert climate.base_temperature == pytest.approx(21.00)
+
+        await climate.set_target_temperature(22.00)
+        assert self._sent_shift(xknx) == pytest.approx(1.00)
+
+    async def test_base_temperature_kept_on_a_repeated_old_target(self) -> None:
+        """A repeated old target while a request waits leaves the base alone."""
+        xknx = XKNX()
+        climate = self._climate_with_base(xknx, 21.00)
+
+        await climate.set_target_temperature(21.50)
+        assert self._sent_shift(xknx) == pytest.approx(0.50)
+
+        # a cyclic send or read response repeats the old target
+        self._set_target(xknx, 21.00)
+        assert climate.base_temperature == pytest.approx(21.00)
+
+        await climate.set_target_temperature(22.00)
+        assert self._sent_shift(xknx) == pytest.approx(1.00)
+
+    async def test_base_temperature_follows_a_one_step_base_move(self) -> None:
+        """A base move of one step is not taken for the answer to a request."""
+        xknx = XKNX()
+        climate = self._add_climate_with_shift_state(xknx, temperature_step=0.5)
+        self._set_target(xknx, 21.00)
+        self._set_shift_state(xknx, 0.00)
+
+        await climate.set_target_temperature(23.00)
+        assert self._sent_shift(xknx) == pytest.approx(2.00)
+
+        # the base moves by one step: the bus reports 23.5 instead of 23.0
+        self._set_target(xknx, 23.50)
+        assert climate.base_temperature == pytest.approx(21.50)
+
+        await climate.set_target_temperature(22.50)
+        assert self._sent_shift(xknx) == pytest.approx(1.00)
+
+    async def test_base_temperature_kept_for_six_pending_requests(self) -> None:
+        """An answer to the first of six requests does not move the base."""
+        xknx = XKNX()
+        climate = self._climate_with_base(xknx, 21.00)
+
+        for target in (21.50, 22.00, 22.50, 23.00, 23.50, 24.00):
+            await climate.set_target_temperature(target)
+            assert self._sent_shift(xknx) == pytest.approx(target - 21.00)
+
+        # the answer to the first request arrives after the sixth was sent
+        self._set_target(xknx, 21.50)
+        assert climate.base_temperature == pytest.approx(21.00)
+
+        await climate.set_target_temperature(24.50)
+        assert self._sent_shift(xknx) == pytest.approx(3.50)
+
     #
     # TEST TEMPERATURE STEP
     #
